@@ -1,8 +1,10 @@
 //! Sample-free General MIDI synthesizer.
 //!
 //! `rumpl` renders Standard MIDI Files without any SoundFont or sample
-//! library: every instrument is synthesized from oscillators, envelopes,
-//! filters, FM, Karplus-Strong plucked strings, and a modal piano model.
+//! library: every instrument is synthesized — from oscillators, envelopes,
+//! filters and FM for the synth sounds, and from physical models for the
+//! acoustic ones: Karplus-Strong plucked strings, modal pianos, bars, bells
+//! and membranes, and digital waveguides for bowed strings and winds.
 //!
 //! The library entry points are:
 //!

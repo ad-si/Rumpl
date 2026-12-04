@@ -109,6 +109,11 @@ pub struct PluckSpec {
   /// Magnetic pickup: output the string's velocity rather than its
   /// displacement, so harmonics fall as 1/n instead of 1/n².
   pub magnetic: bool,
+  /// Buzzing bridge (sitar jawari, shamisen sawari): how much the string's
+  /// speaking length shortens as it wraps onto the curved bridge, as a
+  /// fraction of its length at full (unit) displacement. Keeps the upper
+  /// partials alive while the note is loud. 0 = off.
+  pub buzz: f32,
 }
 
 /// Parameters for a modal piano voice (see `synth::piano`). When a `Patch`
@@ -158,6 +163,83 @@ pub struct ModalSpec {
   pub tremolo_depth: f32, // 0..1 amplitude dip
 }
 
+/// Parameters for a bowed-string waveguide voice (see `synth::bowed`). When a
+/// `Patch` carries one of these the synth builds a `VoiceKind::Bowed`.
+#[derive(Clone, Copy, Debug)]
+pub struct BowSpec {
+  /// One entry per player (a section is several detuned strings).
+  pub players: &'static [StringSpec],
+  pub bow_pos: f32, // bow–bridge distance as a fraction of the string (β)
+  pub pressure: f32, // bow force 0..1: more grip, a grittier, brighter tone
+  pub brightness: f32, // string loop low-pass corner, multiples of f0
+  pub ring: f32,    // free-string T60 at middle C once the bow lifts, s
+  pub body: f32,    // body size: resonance frequencies × this (violin = 1)
+  /// Sections: pick the body by the note, from double bass up to violin,
+  /// as an orchestra hands low notes to the larger instruments.
+  pub body_follows_key: bool,
+  pub bow_noise: f32, // rosin roughness on the bow speed
+  pub attack: f32,    // bow speed ramp-in, s
+  pub release: f32,   // bow lift time, s
+  pub vibrato_hz: f32,
+  pub vibrato_cents: f32,
+  pub vibrato_delay: f32,
+  pub tremolo_hz: f32, // bow-stroke reversals per second / 2; 0 = one stroke
+}
+
+/// How a wind instrument's bore is excited (see `synth::wind`).
+#[derive(Clone, Copy, Debug)]
+pub enum Exciter {
+  /// Single reed on a cylinder (clarinet). `slope`: reed stiffness.
+  Reed { slope: f32 },
+  /// Reed on a conical bore, as a cylinder split at `pos` (sax, double
+  /// reeds).
+  Cone { slope: f32, pos: f32 },
+  /// Lip valve (brass).
+  Lips,
+  /// Air jet across an edge (flutes). `stopped`: closed far end, so mostly
+  /// odd harmonics (pan pipes, vessel flutes).
+  Jet { stopped: bool },
+}
+
+/// Parameters for a wind waveguide voice. When a `Patch` carries one of
+/// these the synth builds a `VoiceKind::Wind`.
+#[derive(Clone, Copy, Debug)]
+pub struct WindSpec {
+  pub exciter: Exciter,
+  /// One entry per player (a section is several detuned instruments).
+  pub players: &'static [StringSpec],
+  pub breath: f32,   // mouth pressure at mf
+  pub dynamics: f32, // how much velocity changes the pressure
+  pub cutoff: f32,   // bell / open-end reflection low-pass corner, Hz
+  pub loss: f32,     // reflection gain at the fundamental
+  pub noise: f32,    // breath turbulence
+  pub attack: f32,   // breath onset, s
+  pub release: f32,  // breath stop, s
+  pub vibrato_hz: f32,
+  pub vibrato_cents: f32,
+  pub vibrato_delay: f32,
+  pub level: f32, // output normalisation
+  /// Brass: nonlinear steepening along the bore (samples of shift at full
+  /// breath) — the "brassy" brightening of loud notes. 0 for other winds.
+  pub brassy: f32,
+  /// Fixed resonances of the instrument body (mouthpiece, tone-hole
+  /// lattice, bell), applied to the radiated sound. They stay put in Hz
+  /// while the note moves, which is much of what tells instruments of one
+  /// family apart.
+  pub formants: &'static [Formant],
+  /// Radiation high-pass corner, Hz (0 = none): a narrow bore and small
+  /// tone holes radiate the low harmonics poorly (oboe, English horn).
+  pub radiation: f32,
+}
+
+/// A peaking-EQ resonance: centre `hz`, quality `q`, `db` of boost.
+#[derive(Clone, Copy, Debug)]
+pub struct Formant {
+  pub hz: f32,
+  pub q: f32,
+  pub db: f32,
+}
+
 /// Two-operator FM: modulator/carrier ratio and modulation index in radians,
 /// both encoded as fixed-point ×10 to keep `const` evaluation simple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +272,8 @@ pub struct Patch {
   pub pluck: Option<PluckSpec>,
   pub piano: Option<PianoSpec>,
   pub modal: Option<ModalSpec>,
+  pub bowed: Option<BowSpec>,
+  pub wind: Option<WindSpec>,
   /// Soft-clipping drive (tanh) before the filter, for tonal and plucked
   /// voices; 0 = clean.
   pub drive: f32,
@@ -225,6 +309,8 @@ const fn p(
     pluck: None,
     piano: None,
     modal: None,
+    bowed: None,
+    wind: None,
     drive: 0.0,
   }
 }
@@ -247,6 +333,8 @@ const fn plucked(
     pluck: Some(pluck),
     piano: None,
     modal: None,
+    bowed: None,
+    wind: None,
     drive: 0.0,
   }
 }
@@ -264,6 +352,8 @@ const fn piano(gain: f32, spec: PianoSpec) -> Patch {
     pluck: None,
     piano: Some(spec),
     modal: None,
+    bowed: None,
+    wind: None,
     drive: 0.0,
   }
 }
@@ -281,6 +371,44 @@ const fn modal(gain: f32, spec: ModalSpec) -> Patch {
     pluck: None,
     piano: None,
     modal: Some(spec),
+    bowed: None,
+    wind: None,
+    drive: 0.0,
+  }
+}
+
+/// Build a bowed-string patch (`oscs`/`env` are an inert fallback).
+const fn bowed(gain: f32, spec: BowSpec) -> Patch {
+  Patch {
+    oscs: SAW,
+    env: EnvSpec::adsr(0.05, 0.1, 1.0, 0.2),
+    filter: None,
+    lfo: None,
+    fm: None,
+    gain,
+    pluck: None,
+    piano: None,
+    modal: None,
+    bowed: Some(spec),
+    wind: None,
+    drive: 0.0,
+  }
+}
+
+/// Build a wind patch (`oscs`/`env` are an inert fallback).
+const fn wind(gain: f32, spec: WindSpec) -> Patch {
+  Patch {
+    oscs: SAW,
+    env: EnvSpec::adsr(0.05, 0.1, 1.0, 0.2),
+    filter: None,
+    lfo: None,
+    fm: None,
+    gain,
+    pluck: None,
+    piano: None,
+    modal: None,
+    bowed: None,
+    wind: Some(spec),
     drive: 0.0,
   }
 }
@@ -359,11 +487,6 @@ const PIANO_HONKY_TONK: PianoSpec = PianoSpec {
   body: 1.3, // upright: boxy, knocky
 };
 
-const STRING_OSC: &[OscSpec] = &[
-  OscSpec::new(Wave::Saw, -7.0, 0.6),
-  OscSpec::new(Wave::Saw, 7.0, 0.6),
-];
-
 const ENS_OSC: &[OscSpec] = &[
   OscSpec::new(Wave::Saw, -10.0, 0.5),
   OscSpec::new(Wave::Saw, 0.0, 0.5),
@@ -374,11 +497,6 @@ const PAD_OSC: &[OscSpec] = &[
   OscSpec::new(Wave::Saw, -12.0, 0.45),
   OscSpec::new(Wave::Saw, 12.0, 0.45),
   OscSpec::at(Wave::Sine, 0.0, 0.3, 1),
-];
-
-const SQR_TRI: &[OscSpec] = &[
-  OscSpec::new(Wave::Square, 0.0, 0.6),
-  OscSpec::new(Wave::Triangle, 0.0, 0.4),
 ];
 
 const NOISE_OSC: &[OscSpec] = &[OscSpec::new(Wave::Noise, 0.0, 1.0)];
@@ -411,6 +529,7 @@ const PLUCK_HARPSI: PluckSpec = PluckSpec {
   damper: 0.08,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 const ACCORDION_OSC: &[OscSpec] = &[
@@ -646,6 +765,7 @@ const PLUCK_CLAV: PluckSpec = PluckSpec {
   damper: 0.02,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 // Hammered dulcimer: courses of three unison strings hit with light wooden
@@ -677,6 +797,7 @@ const PLUCK_DULCIMER: PluckSpec = PluckSpec {
   damper: 1.5,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 const PLUCK_NYLON: PluckSpec = PluckSpec {
@@ -688,6 +809,7 @@ const PLUCK_NYLON: PluckSpec = PluckSpec {
   damper: 0.12,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 const PLUCK_STEEL: PluckSpec = PluckSpec {
@@ -699,6 +821,7 @@ const PLUCK_STEEL: PluckSpec = PluckSpec {
   damper: 0.12,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 // Electric guitars: solid body, so the string rings long and its tone is
@@ -713,6 +836,7 @@ const PLUCK_JAZZ: PluckSpec = PluckSpec {
   damper: 0.1,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 // Clean (chorused): a second, slightly detuned copy of the string stands in
@@ -739,6 +863,7 @@ const PLUCK_CLEAN: PluckSpec = PluckSpec {
   damper: 0.1,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 // Palm-muted: the hand on the bridge kills the highs and the ring.
@@ -751,6 +876,7 @@ const PLUCK_MUTED: PluckSpec = PluckSpec {
   damper: 0.05,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 const PLUCK_DRIVEN: PluckSpec = PluckSpec {
@@ -762,6 +888,7 @@ const PLUCK_DRIVEN: PluckSpec = PluckSpec {
   damper: 0.08,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 // Natural harmonic at the 12th fret: the string sounds an octave up with
@@ -781,6 +908,7 @@ const PLUCK_HARMONICS: PluckSpec = PluckSpec {
   damper: 0.15,
   noise: 0.85,
   magnetic: false,
+  buzz: 0.0,
 };
 
 // Basses: long, heavy strings. The fundamental sustains for seconds while
@@ -801,6 +929,7 @@ const PLUCK_UPRIGHT: PluckSpec = PluckSpec {
   damper: 0.12,
   noise: 0.1,
   magnetic: false,
+  buzz: 0.0,
 };
 
 // Fingered electric: roundwound steel plucked by fingertips between the
@@ -815,6 +944,7 @@ const PLUCK_FINGER: PluckSpec = PluckSpec {
   damper: 0.1,
   noise: 0.2,
   magnetic: true,
+  buzz: 0.0,
 };
 
 // Picked electric: a plectrum near the bridge — brighter, with a click.
@@ -827,6 +957,7 @@ const PLUCK_PICK: PluckSpec = PluckSpec {
   damper: 0.06,
   noise: 0.85,
   magnetic: true,
+  buzz: 0.0,
 };
 
 // Fretless: the string stops on the fingertip instead of a fret, so the upper
@@ -855,6 +986,7 @@ const PLUCK_FRETLESS: PluckSpec = PluckSpec {
   damper: 0.1,
   noise: 0.1,
   magnetic: true,
+  buzz: 0.0,
 };
 
 // Slap (thumb): the string is struck right at the end of the neck and
@@ -868,6 +1000,7 @@ const PLUCK_SLAP: PluckSpec = PluckSpec {
   damper: 0.05,
   noise: 1.0,
   magnetic: true,
+  buzz: 0.0,
 };
 
 // Pop: the string is pulled away and snapped back onto the frets — even
@@ -881,6 +1014,795 @@ const PLUCK_POP: PluckSpec = PluckSpec {
   damper: 0.05,
   noise: 1.0,
   magnetic: true,
+  buzz: 0.0,
+};
+
+// ---- bowed strings --------------------------------------------------------
+
+// Solo strings: bowed a little nearer the bridge than the fingerboard, with
+// a singing vibrato that comes in after the note has spoken. The body sets
+// the instrument: a violin's air and wood resonances sit around 275–560 Hz,
+// a cello's about an octave lower, a double bass's lower still.
+const VIOLIN: BowSpec = BowSpec {
+  players: ONE_STRING,
+  bow_pos: 0.12,
+  pressure: 0.75,
+  brightness: 12.0,
+  ring: 1.0,
+  body: 1.0,
+  body_follows_key: false,
+  bow_noise: 0.04,
+  attack: 0.08,
+  release: 0.12,
+  vibrato_hz: 5.6,
+  vibrato_cents: 14.0,
+  vibrato_delay: 0.3,
+  tremolo_hz: 0.0,
+};
+
+const VIOLA: BowSpec = BowSpec {
+  bow_pos: 0.13,
+  body: 0.78,
+  vibrato_hz: 5.4,
+  ..VIOLIN
+};
+
+const CELLO: BowSpec = BowSpec {
+  bow_pos: 0.13,
+  body: 0.45,
+  ring: 1.5,
+  attack: 0.1,
+  vibrato_hz: 5.2,
+  vibrato_cents: 12.0,
+  ..VIOLIN
+};
+
+const CONTRABASS: BowSpec = BowSpec {
+  bow_pos: 0.14,
+  body: 0.3,
+  ring: 2.0,
+  attack: 0.12,
+  release: 0.15,
+  vibrato_hz: 4.8,
+  vibrato_cents: 10.0,
+  ..VIOLIN
+};
+
+// A section: several players, each a few cents off and with their own
+// vibrato, so the sum shimmers rather than beating like a chorus effect.
+const SECTION: &[StringSpec] = &[
+  StringSpec {
+    detune_cents: 0.0,
+    octave: 0,
+    mix: 1.0,
+  },
+  StringSpec {
+    detune_cents: 6.0,
+    octave: 0,
+    mix: 0.9,
+  },
+  StringSpec {
+    detune_cents: -5.0,
+    octave: 0,
+    mix: 0.9,
+  },
+];
+
+// Tremolo: the section saws rapidly up and down at the tip of the bow.
+const TREMOLO_STRINGS: BowSpec = BowSpec {
+  players: SECTION,
+  body_follows_key: true,
+  attack: 0.03,
+  vibrato_cents: 6.0,
+  tremolo_hz: 6.5,
+  ..VIOLIN
+};
+
+// String ensembles: a section of three on each note, played on the
+// instrument whose body suits the note. "Slow strings" swell in with long bows.
+const STRING_ENSEMBLE: BowSpec = BowSpec {
+  players: SECTION,
+  body_follows_key: true,
+  attack: 0.15,
+  release: 0.3,
+  vibrato_cents: 10.0,
+  vibrato_delay: 0.2,
+  ..VIOLIN
+};
+
+const SLOW_STRINGS: BowSpec = BowSpec {
+  attack: 0.45,
+  release: 0.5,
+  pressure: 0.65,
+  ..STRING_ENSEMBLE
+};
+
+// Fiddle: a violin played folk-style — more bow pressure nearer the bridge
+// (brighter, grittier), quicker attacks and only a little vibrato.
+const FIDDLE: BowSpec = BowSpec {
+  bow_pos: 0.09,
+  pressure: 0.9,
+  bow_noise: 0.07,
+  attack: 0.04,
+  vibrato_cents: 7.0,
+  vibrato_delay: 0.25,
+  ..VIOLIN
+};
+
+// ---- winds ---------------------------------------------------------------
+//
+// `breath` is quoted for mf; `cutoff` is where the bell starts letting the
+// harmonics out instead of reflecting them (lower = darker, and the brass
+// get brighter with `dynamics` as the breath rises).
+
+const ONE_PLAYER: &[StringSpec] = ONE_STRING;
+
+// Three players, a few cents apart, for the brass section.
+const BRASS_PLAYERS: &[StringSpec] = &[
+  StringSpec {
+    detune_cents: 0.0,
+    octave: 0,
+    mix: 1.0,
+  },
+  StringSpec {
+    detune_cents: 5.0,
+    octave: 0,
+    mix: 0.85,
+  },
+  StringSpec {
+    detune_cents: -4.0,
+    octave: 0,
+    mix: 0.85,
+  },
+];
+
+const TRUMPET: WindSpec = WindSpec {
+  exciter: Exciter::Lips,
+  players: ONE_PLAYER,
+  breath: 0.8,
+  dynamics: 0.5,
+  cutoff: 5_000.0,
+  loss: 0.95,
+  noise: 0.03,
+  attack: 0.03,
+  release: 0.05,
+  vibrato_hz: 5.0,
+  vibrato_cents: 8.0,
+  vibrato_delay: 0.35,
+  level: 1.0,
+  brassy: 2.5,
+  formants: &[],
+  radiation: 0.0,
+};
+
+const TROMBONE: WindSpec = WindSpec {
+  cutoff: 3_000.0,
+  brassy: 3.0,
+  attack: 0.04,
+  vibrato_cents: 6.0,
+  ..TRUMPET
+};
+
+const TUBA: WindSpec = WindSpec {
+  cutoff: 1_500.0,
+  attack: 0.05,
+  vibrato_cents: 4.0,
+  ..TRUMPET
+};
+
+// French horn: the hand in the bell and the backward-facing bell darken
+// and soften it.
+const FRENCH_HORN: WindSpec = WindSpec {
+  cutoff: 1_200.0,
+  brassy: 1.0,
+  attack: 0.06,
+  release: 0.08,
+  vibrato_cents: 3.0,
+  ..TRUMPET
+};
+
+const BRASS_SECTION: WindSpec = WindSpec {
+  players: BRASS_PLAYERS,
+  cutoff: 3_500.0,
+  attack: 0.04,
+  vibrato_cents: 6.0,
+  ..TRUMPET
+};
+
+const CLARINET: WindSpec = WindSpec {
+  exciter: Exciter::Reed { slope: 0.3 },
+  players: ONE_PLAYER,
+  breath: 0.7,
+  dynamics: 0.4,
+  cutoff: 3_000.0,
+  loss: 0.95,
+  noise: 0.1,
+  attack: 0.025,
+  release: 0.05,
+  vibrato_hz: 5.0,
+  vibrato_cents: 3.0,
+  vibrato_delay: 0.4,
+  level: 1.0,
+  brassy: 0.0,
+  formants: &[],
+  radiation: 0.0,
+};
+
+// Saxophones: a soft single reed on a wide cone — every harmonic, bright,
+// with a jazz vibrato. Smaller horns are brighter.
+const ALTO_SAX: WindSpec = WindSpec {
+  // A slope of 0.25 overblows the top notes an octave when played softly.
+  exciter: Exciter::Cone {
+    slope: 0.3,
+    pos: 0.4,
+  },
+  players: ONE_PLAYER,
+  breath: 0.9,
+  dynamics: 0.3,
+  cutoff: 4_500.0,
+  loss: 0.95,
+  noise: 0.05,
+  attack: 0.015, // tongued: the reed speaks at once
+  release: 0.05,
+  vibrato_hz: 5.0,
+  vibrato_cents: 15.0,
+  vibrato_delay: 0.3,
+  level: 1.0,
+  brassy: 0.0,
+  formants: ALTO_FORMANTS,
+  radiation: 0.0,
+};
+
+// The four saxophones share a reed and a bore shape; what sets them apart
+// is size. Each step down the family (soprano → alto → tenor → baritone) is
+// about a fourth or fifth longer, and the body resonances move down with
+// it: a low "throat" formant where the tone-hole lattice still reflects
+// strongly, and the mouthpiece/reed resonance that gives the edge. Soprano:
+// bright and nasal, quick narrow vibrato. Tenor: warmer and breathier, wider
+// slower vibrato. Baritone: dark with a honk in the low mids.
+const ALTO_FORMANTS: &[Formant] = &[
+  Formant {
+    hz: 800.0,
+    q: 1.2,
+    db: 7.0,
+  },
+  Formant {
+    hz: 2_400.0,
+    q: 2.0,
+    db: 7.0,
+  },
+];
+
+const SOPRANO_SAX: WindSpec = WindSpec {
+  cutoff: 6_000.0,
+  noise: 0.04,
+  vibrato_hz: 5.6,
+  vibrato_cents: 12.0,
+  formants: &[
+    Formant {
+      hz: 1_200.0,
+      q: 1.5,
+      db: 8.0,
+    },
+    Formant {
+      hz: 3_600.0,
+      q: 2.0,
+      db: 8.0,
+    },
+  ],
+  ..ALTO_SAX
+};
+
+const TENOR_SAX: WindSpec = WindSpec {
+  cutoff: 3_500.0,
+  noise: 0.07,
+  vibrato_hz: 4.8,
+  vibrato_cents: 18.0,
+  formants: &[
+    Formant {
+      hz: 600.0,
+      q: 1.2,
+      db: 7.0,
+    },
+    Formant {
+      hz: 1_800.0,
+      q: 1.8,
+      db: 8.0,
+    },
+  ],
+  ..ALTO_SAX
+};
+
+const BARITONE_SAX: WindSpec = WindSpec {
+  cutoff: 3_000.0,
+  noise: 0.06,
+  vibrato_hz: 4.5,
+  vibrato_cents: 10.0,
+  formants: &[
+    Formant {
+      hz: 400.0,
+      q: 1.0,
+      db: 8.0,
+    },
+    Formant {
+      hz: 1_200.0,
+      q: 1.6,
+      db: 9.0,
+    },
+  ],
+  ..ALTO_SAX
+};
+
+// Double reeds: a stiffer, narrower reed on a narrow cone. The narrow bore
+// and small tone holes radiate the low harmonics poorly, so the fundamental
+// is weaker than the 2nd–4th harmonics, and strong fixed formants (oboe
+// ≈1.2 and ≈2.9 kHz) give the nasal, reedy colour.
+const OBOE: WindSpec = WindSpec {
+  exciter: Exciter::Cone {
+    slope: 0.3,
+    pos: 0.38,
+  },
+  cutoff: 6_000.0,
+  // A high-resistance double reed: hardly any breath noise.
+  noise: 0.02,
+  vibrato_hz: 5.5,
+  vibrato_cents: 10.0,
+  formants: &[
+    Formant {
+      hz: 1_200.0,
+      q: 1.5,
+      db: 9.0,
+    },
+    Formant {
+      hz: 2_900.0,
+      q: 2.0,
+      db: 6.0,
+    },
+  ],
+  radiation: 800.0,
+  ..ALTO_SAX
+};
+
+// A fifth lower, and the bulb bell (Liebesfuß) covers the tone: formants
+// further down, a darker top.
+const ENGLISH_HORN: WindSpec = WindSpec {
+  cutoff: 3_500.0,
+  formants: &[
+    Formant {
+      hz: 900.0,
+      q: 1.4,
+      db: 9.0,
+    },
+    Formant {
+      hz: 2_300.0,
+      q: 2.0,
+      db: 4.0,
+    },
+  ],
+  radiation: 550.0,
+  ..OBOE
+};
+
+const BASSOON: WindSpec = WindSpec {
+  exciter: Exciter::Cone {
+    slope: 0.35,
+    pos: 0.4,
+  },
+  cutoff: 1_500.0,
+  // Its stiffer reed beats shut at the saxophones' pressure.
+  breath: 0.8,
+  vibrato_cents: 8.0,
+  formants: &[],
+  radiation: 0.0,
+  ..OBOE
+};
+
+// Shehnai: a shawm — a wide double reed, loud, very bright and nasal, with
+// a wide, fast ornamental vibrato.
+const SHANAI: WindSpec = WindSpec {
+  exciter: Exciter::Cone {
+    slope: 0.3,
+    pos: 0.4,
+  },
+  cutoff: 8_000.0,
+  vibrato_hz: 6.0,
+  vibrato_cents: 20.0,
+  formants: &[],
+  ..ALTO_SAX
+};
+
+// Bagpipe chanter: a double reed fed from the bag, so the pressure is
+// constant — no dynamics, no vibrato, and the notes stop dead.
+const BAGPIPE: WindSpec = WindSpec {
+  exciter: Exciter::Cone {
+    slope: 0.25,
+    pos: 0.42,
+  },
+  cutoff: 7_000.0,
+  dynamics: 0.0,
+  attack: 0.015,
+  release: 0.02,
+  vibrato_cents: 0.0,
+  formants: &[],
+  ..ALTO_SAX
+};
+
+const FLUTE: WindSpec = WindSpec {
+  exciter: Exciter::Jet { stopped: false },
+  players: ONE_PLAYER,
+  breath: 1.0,
+  dynamics: 0.4,
+  cutoff: 4_000.0,
+  loss: 0.98,
+  noise: 0.1,
+  attack: 0.05,
+  release: 0.06,
+  vibrato_hz: 5.5,
+  vibrato_cents: 12.0,
+  vibrato_delay: 0.3,
+  level: 1.0,
+  brassy: 0.0,
+  formants: &[],
+  radiation: 0.0,
+};
+
+const PICCOLO: WindSpec = WindSpec {
+  cutoff: 6_000.0,
+  noise: 0.08,
+  ..FLUTE
+};
+
+// Recorder: a fixed windway, so a steadier, purer tone and little vibrato.
+const RECORDER: WindSpec = WindSpec {
+  cutoff: 3_000.0,
+  noise: 0.04,
+  attack: 0.03,
+  vibrato_cents: 3.0,
+  ..FLUTE
+};
+
+const PAN_FLUTE: WindSpec = WindSpec {
+  exciter: Exciter::Jet { stopped: true },
+  cutoff: 2_500.0,
+  noise: 0.25,
+  vibrato_cents: 8.0,
+  ..FLUTE
+};
+
+// Blowing across a bottle: a Helmholtz resonator — almost a pure tone in a
+// lot of breath.
+const BLOWN_BOTTLE: WindSpec = WindSpec {
+  exciter: Exciter::Jet { stopped: true },
+  cutoff: 800.0,
+  noise: 0.35,
+  attack: 0.08,
+  vibrato_cents: 0.0,
+  ..FLUTE
+};
+
+// Shakuhachi: an end-blown bamboo flute with a sharp edge — very breathy,
+// with a slow, deep vibrato made by shaking the head.
+const SHAKUHACHI: WindSpec = WindSpec {
+  cutoff: 2_500.0,
+  noise: 0.35,
+  attack: 0.08,
+  vibrato_hz: 4.5,
+  vibrato_cents: 20.0,
+  vibrato_delay: 0.45,
+  ..FLUTE
+};
+
+const WHISTLE: WindSpec = WindSpec {
+  cutoff: 6_000.0,
+  noise: 0.05,
+  attack: 0.02,
+  vibrato_cents: 10.0,
+  ..FLUTE
+};
+
+// Ocarina: a vessel flute, another Helmholtz resonator — round and pure.
+const OCARINA: WindSpec = WindSpec {
+  exciter: Exciter::Jet { stopped: true },
+  cutoff: 1_000.0,
+  noise: 0.06,
+  vibrato_cents: 6.0,
+  ..FLUTE
+};
+
+// ---- plucked and struck orchestral and ethnic instruments ----------------
+
+// Pizzicato: gut strings plucked with the fingertip over the fingerboard — a
+// dark, soft "plunk" whose highs vanish at once, ringing only briefly
+// through the body. A section of three.
+const PLUCK_PIZZICATO: PluckSpec = PluckSpec {
+  strings: SECTION,
+  decay: 0.7,
+  damp: 0.0,
+  hf_decay: 0.12,
+  pluck_pos: 0.3,
+  damper: 0.25,
+  noise: 0.15,
+  magnetic: false,
+  buzz: 0.0,
+};
+
+// Concert harp: gut and wire strings plucked mid-length by the fingertips
+// (round tone, weak even harmonics), long ring, no dampers.
+const PLUCK_HARP: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 4.0,
+  damp: 0.0,
+  hf_decay: 0.6,
+  pluck_pos: 0.42,
+  damper: 2.5,
+  noise: 0.1,
+  magnetic: false,
+  buzz: 0.0,
+};
+
+// Sitar: steel strings over the wide, curved jawari bridge, which they keep
+// touching and buzzing against — the bright, sustained "zing". A struck
+// plectrum (mizrab).
+const PLUCK_SITAR: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 3.5,
+  damp: 0.0,
+  hf_decay: 1.2,
+  pluck_pos: 0.1,
+  damper: 0.6,
+  noise: 0.5,
+  magnetic: false,
+  buzz: 0.03,
+};
+
+// Banjo: steel strings on a bridge standing on a drum head — bright, twangy,
+// and quick to die as the membrane soaks up the energy.
+const PLUCK_BANJO: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 1.1,
+  damp: 0.04,
+  hf_decay: 0.0,
+  pluck_pos: 0.08,
+  damper: 0.15,
+  noise: 0.9,
+  magnetic: false,
+  buzz: 0.0,
+};
+
+// Shamisen: silk strings struck with a big plectrum (bachi) that also slaps
+// the skin; the lowest string buzzes against the neck (sawari).
+const PLUCK_SHAMISEN: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 1.2,
+  damp: 0.0,
+  hf_decay: 0.5,
+  pluck_pos: 0.07,
+  damper: 0.2,
+  noise: 1.0,
+  magnetic: false,
+  buzz: 0.02,
+};
+
+// Koto: long silk/nylon strings on movable bridges over a paulownia body,
+// plucked near the end with ivory picks.
+const PLUCK_KOTO: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 2.8,
+  damp: 0.0,
+  hf_decay: 0.45,
+  pluck_pos: 0.11,
+  damper: 0.6,
+  noise: 0.6,
+  magnetic: false,
+  buzz: 0.0,
+};
+
+// Timpani: a membrane over a kettle. The enclosed air pulls the drumhead's
+// modes into a near-harmonic series (Rossing: 1 : 1.5 : 1.98 : 2.44 : 2.94,
+// with the (1,1) mode as the pitch); the inharmonic (0,1) "thump" below it
+// radiates strongly but dies at once. Felt mallets.
+const TIMPANI: ModalSpec = ModalSpec {
+  modes: &[
+    mode(0.86, 0.5, 0.08),  // (0,1) — thump
+    mode(1.0, 1.0, 1.0),    // (1,1) — principal
+    mode(1.50, 0.55, 0.8),  // (2,1)
+    mode(1.98, 0.35, 0.65), // (3,1)
+    mode(2.44, 0.20, 0.5),  // (4,1)
+    mode(2.94, 0.10, 0.4),  // (5,1)
+    mode(3.42, 0.05, 0.3),
+  ],
+  decay: 3.5,
+  key_decay: 0.6,
+  corner: 900.0,
+  hardness: 1.0,
+  click: 0.15,
+  onset: 0.002,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Music box: a steel comb whose teeth are clamped–free bars (modes at
+// 1 : 6.27 : 17.55), plucked by pins and ringing on undamped over the box.
+const MUSIC_BOX: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(6.27, 0.25, 0.3),
+    mode(17.55, 0.06, 0.1),
+  ],
+  decay: 3.5,
+  key_decay: 0.5,
+  corner: 6_000.0,
+  hardness: 0.4,
+  click: 0.06,
+  onset: 0.0005,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Kalimba: steel tines on a hollow box, pressed down and released by the
+// thumb. The tine's first overtone sits far up (~6×) and dies fast; the box
+// adds a short woody knock.
+const KALIMBA: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(5.9, 0.18, 0.12),
+    mode(15.6, 0.04, 0.05),
+  ],
+  decay: 1.6,
+  key_decay: 0.5,
+  corner: 2_500.0,
+  hardness: 0.5,
+  click: 0.12,
+  onset: 0.001,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Tinkle bell: a small cast bell. Inharmonic partials, each split into a
+// slowly beating doublet (no bell is perfectly round); long ring.
+const TINKLE_BELL: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(2.32, 0.7, 0.7),
+    mode(4.25, 0.45, 0.45),
+    mode(6.63, 0.25, 0.3),
+    mode(9.38, 0.12, 0.2),
+  ],
+  decay: 3.0,
+  key_decay: 0.4,
+  corner: 6_000.0,
+  hardness: 0.5,
+  click: 0.08,
+  onset: 0.0005,
+  spread_cents: 3.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Agogô: a thin iron cone struck with a stick — a clanking, inharmonic,
+// short ring.
+const AGOGO: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(2.57, 0.6, 0.6),
+    mode(4.09, 0.35, 0.4),
+    mode(5.95, 0.2, 0.3),
+  ],
+  decay: 0.9,
+  key_decay: 0.3,
+  corner: 5_000.0,
+  hardness: 0.6,
+  click: 0.2,
+  onset: 0.0004,
+  spread_cents: 4.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Steel drum: each note is a hammered dome on the pan, tuned so its first
+// modes fall on the fundamental, octave and twelfth; rubber-tipped sticks.
+// The tuned modes beat slightly against their neighbours.
+const STEEL_DRUM: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(2.0, 0.65, 0.8),
+    mode(3.0, 0.3, 0.6),
+    mode(4.02, 0.12, 0.4),
+    mode(5.1, 0.05, 0.3),
+  ],
+  decay: 1.4,
+  key_decay: 0.4,
+  corner: 2_800.0,
+  hardness: 0.7,
+  click: 0.1,
+  onset: 0.001,
+  spread_cents: 2.5,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Woodblock: a slotted hardwood block — a hollow knock with a couple of
+// inharmonic body modes, gone in a tenth of a second.
+const WOODBLOCK: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(2.43, 0.4, 0.6),
+    mode(3.87, 0.15, 0.4),
+  ],
+  decay: 0.22,
+  key_decay: 0.3,
+  corner: 4_000.0,
+  hardness: 0.5,
+  click: 0.35,
+  onset: 0.0003,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Taiko: a huge, thick cowhide membrane. Ideal circular-membrane modes
+// (Bessel zeros 1 : 1.59 : 2.14 : 2.30 : 2.65 : 2.92) an octave below the
+// played note, struck with heavy sticks.
+const TAIKO: ModalSpec = ModalSpec {
+  modes: &[
+    mode(0.5, 1.0, 1.0),
+    mode(0.797, 0.6, 0.6),
+    mode(1.068, 0.4, 0.45),
+    mode(1.150, 0.3, 0.4),
+    mode(1.327, 0.2, 0.3),
+    mode(1.459, 0.12, 0.25),
+  ],
+  decay: 1.0,
+  key_decay: 0.3,
+  corner: 900.0,
+  hardness: 0.8,
+  click: 0.3,
+  onset: 0.001,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Melodic tom: a tunable single-headed tom — membrane modes on the note,
+// sticks, a short ring.
+const MELODIC_TOM: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(1.59, 0.55, 0.6),
+    mode(2.14, 0.35, 0.45),
+    mode(2.30, 0.25, 0.4),
+    mode(2.65, 0.15, 0.3),
+  ],
+  decay: 0.6,
+  key_decay: 0.3,
+  corner: 1_800.0,
+  hardness: 0.8,
+  click: 0.25,
+  onset: 0.0008,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
 };
 
 // ---- organs --------------------------------------------------------------
@@ -1065,15 +1987,7 @@ const fn patch_for(prog: u8) -> Patch {
     // 8..15 — Chromatic percussion
     8 => modal(0.7, CELESTA),
     9 => modal(0.6, GLOCKENSPIEL),
-    10 => p(
-      // music box
-      TRI,
-      EnvSpec::adsr(0.001, 0.8, 0.0, 0.3),
-      None,
-      None,
-      Some(FmSpec::new(50, 20)),
-      0.7,
-    ),
+    10 => modal(0.78, MUSIC_BOX),
     11 => modal(0.7, VIBRAPHONE),
     12 => modal(1.2, MARIMBA),
     13 => modal(1.2, XYLOPHONE),
@@ -1197,76 +2111,19 @@ const fn patch_for(prog: u8) -> Patch {
     ),
 
     // 40..47 — Solo strings
-    40 | 41 => p(
-      // violin / viola
-      STRING_OSC,
-      EnvSpec::adsr(0.08, 0.3, 0.85, 0.2),
-      lp(3_500.0, 0.7, 0.5, 0.0),
-      vibrato(5.5, 0.02, 0.4),
-      None,
-      0.6,
-    ),
-    42 | 43 => p(
-      // cello / contrabass
-      STRING_OSC,
-      EnvSpec::adsr(0.06, 0.3, 0.85, 0.2),
-      lp(2_500.0, 0.7, 0.5, 0.0),
-      vibrato(5.0, 0.02, 0.3),
-      None,
-      0.6,
-    ),
-    44 => p(
-      // tremolo strings
-      STRING_OSC,
-      EnvSpec::adsr(0.05, 0.2, 0.85, 0.15),
-      lp(3_000.0, 0.7, 0.5, 0.0),
-      Some(LfoSpec {
-        rate: 7.0,
-        depth: 0.4,
-        target: LfoTarget::Amp,
-        delay: 0.0,
-      }),
-      None,
-      0.6,
-    ),
-    45 => p(
-      // pizzicato strings
-      TRI,
-      EnvSpec::adsr(0.005, 0.3, 0.0, 0.1),
-      lp(2_500.0, 0.7, 0.6, 0.4),
-      None,
-      None,
-      0.7,
-    ),
-    46 => p(
-      // orchestral harp
-      TRI,
-      EnvSpec::adsr(0.002, 1.5, 0.0, 0.3),
-      lp(3_000.0, 0.7, 0.6, 0.0),
-      None,
-      None,
-      0.7,
-    ),
-    47 => p(
-      // timpani
-      SINE,
-      EnvSpec::adsr(0.005, 0.8, 0.0, 0.3),
-      None,
-      None,
-      Some(FmSpec::new(14, 50)),
-      0.8,
-    ),
+    40 => bowed(0.74, VIOLIN),
+    41 => bowed(1.27, VIOLA),
+    42 => bowed(1.35, CELLO),
+    43 => bowed(1.35, CONTRABASS),
+    44 => bowed(1.4, TREMOLO_STRINGS),
+    45 => plucked(TRI, 0.77, PLUCK_PIZZICATO)
+      .with_filter(lp(2_500.0, 0.8, 0.5, 0.0)),
+    46 => plucked(TRI, 0.67, PLUCK_HARP),
+    47 => modal(1.06, TIMPANI),
 
     // 48..55 — Ensemble
-    48 | 49 => p(
-      // string ensembles
-      ENS_OSC,
-      EnvSpec::adsr(0.15, 0.4, 0.85, 0.4),
-      lp(3_500.0, 0.7, 0.5, 0.0),
-      vibrato(5.0, 0.015, 0.3),
-      None,
-      0.55,
-    ),
+    48 => bowed(0.63, STRING_ENSEMBLE),
+    49 => bowed(0.82, SLOW_STRINGS),
     50 | 51 => p(
       // synth strings
       ENS_OSC,
@@ -1305,24 +2162,19 @@ const fn patch_for(prog: u8) -> Patch {
     ),
 
     // 56..63 — Brass
-    56..=59 => p(
-      // trumpet / trombone / tuba / muted trumpet
-      SAW,
-      EnvSpec::adsr(0.04, 0.15, 0.9, 0.15),
-      lp(2_500.0, 0.9, 0.7, 0.5),
-      vibrato(5.0, 0.012, 0.35),
-      None,
-      0.6,
-    ),
-    60 | 61 => p(
-      // french horn / brass section
-      SAW,
-      EnvSpec::adsr(0.06, 0.2, 0.9, 0.2),
-      lp(2_200.0, 0.8, 0.6, 0.4),
-      vibrato(5.0, 0.01, 0.3),
-      None,
-      0.6,
-    ),
+    56 => wind(1.02, TRUMPET),
+    57 => wind(1.06, TROMBONE),
+    58 => wind(1.06, TUBA),
+    // Harmon mute: the bell is plugged, leaving a thin, nasal buzz.
+    59 => wind(1.36, TRUMPET).with_filter(Some(FilterSpec {
+      mode: FilterMode::Band,
+      cutoff: 1_800.0,
+      res: 1.5,
+      key_track: 0.3,
+      env_amount: 0.0,
+    })),
+    60 => wind(0.46, FRENCH_HORN),
+    61 => wind(1.07, BRASS_SECTION),
     62 | 63 => p(
       // synth brass
       SAW,
@@ -1334,53 +2186,24 @@ const fn patch_for(prog: u8) -> Patch {
     ),
 
     // 64..71 — Reed
-    64..=67 => p(
-      // saxophones
-      SQR_TRI,
-      EnvSpec::adsr(0.05, 0.15, 0.85, 0.15),
-      lp(2_800.0, 1.0, 0.6, 0.4),
-      vibrato(5.0, 0.012, 0.3),
-      None,
-      0.6,
-    ),
-    68 | 69 => p(
-      // oboe / english horn
-      SQR,
-      EnvSpec::adsr(0.04, 0.15, 0.85, 0.15),
-      lp(3_000.0, 0.9, 0.6, 0.3),
-      vibrato(5.5, 0.012, 0.3),
-      None,
-      0.55,
-    ),
-    70 | 71 => p(
-      // bassoon / clarinet
-      SQR,
-      EnvSpec::adsr(0.05, 0.15, 0.85, 0.15),
-      lp(2_500.0, 0.8, 0.6, 0.3),
-      vibrato(5.0, 0.01, 0.3),
-      None,
-      0.55,
-    ),
+    64 => wind(0.63, SOPRANO_SAX),
+    65 => wind(0.65, ALTO_SAX),
+    66 => wind(0.73, TENOR_SAX),
+    67 => wind(0.83, BARITONE_SAX),
+    68 => wind(0.99, OBOE),
+    69 => wind(0.77, ENGLISH_HORN),
+    70 => wind(1.43, BASSOON),
+    71 => wind(1.02, CLARINET),
 
     // 72..79 — Pipe
-    72..=75 => p(
-      // piccolo / flute / recorder / pan flute
-      TRI,
-      EnvSpec::adsr(0.06, 0.1, 0.9, 0.15),
-      lp(4_000.0, 0.7, 0.6, 0.0),
-      vibrato(5.5, 0.02, 0.3),
-      None,
-      0.55,
-    ),
-    76..=79 => p(
-      // bottle / shakuhachi / whistle / ocarina
-      SINE,
-      EnvSpec::adsr(0.08, 0.1, 0.85, 0.2),
-      lp(3_500.0, 0.7, 0.5, 0.0),
-      vibrato(5.5, 0.02, 0.3),
-      None,
-      0.55,
-    ),
+    72 => wind(0.98, PICCOLO),
+    73 => wind(0.98, FLUTE),
+    74 => wind(0.98, RECORDER),
+    75 => wind(0.99, PAN_FLUTE),
+    76 => wind(1.23, BLOWN_BOTTLE),
+    77 => wind(1.17, SHAKUHACHI),
+    78 => wind(1.11, WHISTLE),
+    79 => wind(1.2, OCARINA),
 
     // 80..87 — Synth lead
     80 => p(
@@ -1498,55 +2321,32 @@ const fn patch_for(prog: u8) -> Patch {
     ),
 
     // 104..111 — Ethnic
-    104..=109 => p(
-      // sitar / banjo / shamisen / koto / kalimba / bagpipe
-      SAW,
-      EnvSpec::adsr(0.005, 0.6, 0.0, 0.2),
-      lp(2_500.0, 0.9, 0.6, 0.5),
-      None,
-      None,
-      0.65,
-    ),
-    110 | 111 => p(
-      // fiddle / shanai
-      SAW,
-      EnvSpec::adsr(0.05, 0.2, 0.85, 0.2),
-      lp(2_800.0, 0.9, 0.6, 0.3),
-      vibrato(5.5, 0.018, 0.3),
-      None,
-      0.6,
-    ),
+    104 => {
+      plucked(SAW, 0.89, PLUCK_SITAR).with_filter(lp(5_000.0, 0.8, 0.0, 0.0))
+    }
+    105 => {
+      plucked(SAW, 0.89, PLUCK_BANJO).with_filter(lp(4_500.0, 1.8, 0.0, 0.0))
+    }
+    106 => {
+      plucked(SAW, 1.38, PLUCK_SHAMISEN).with_filter(lp(4_000.0, 1.2, 0.0, 0.0))
+    }
+    107 => {
+      plucked(TRI, 0.93, PLUCK_KOTO).with_filter(lp(4_000.0, 0.9, 0.0, 0.0))
+    }
+    108 => modal(0.75, KALIMBA),
+    109 => wind(0.34, BAGPIPE),
+    110 => bowed(1.5, FIDDLE),
+    111 => wind(1.05, SHANAI),
 
     // 112..119 — Percussive
-    112 => p(
-      // tinkle bell
-      SINE,
-      EnvSpec::adsr(0.001, 1.5, 0.0, 0.5),
-      None,
-      None,
-      Some(FmSpec::new(35, 30)),
-      0.7,
-    ),
-    113 | 114 => p(
-      // agogo / steel drums
-      TRI,
-      EnvSpec::adsr(0.002, 0.6, 0.0, 0.2),
-      lp(3_000.0, 0.9, 0.6, 0.0),
-      None,
-      Some(FmSpec::new(25, 20)),
-      0.7,
-    ),
-    115 | 116 => p(
-      // woodblock / taiko
-      TRI,
-      EnvSpec::adsr(0.002, 0.3, 0.0, 0.1),
-      lp(2_000.0, 1.5, 0.5, 0.0),
-      None,
-      None,
-      0.7,
-    ),
-    117 | 118 => p(
-      // melodic / synth toms
+    112 => modal(1.5, TINKLE_BELL),
+    113 => modal(1.29, AGOGO),
+    114 => modal(1.18, STEEL_DRUM),
+    115 => modal(1.08, WOODBLOCK),
+    116 => modal(0.88, TAIKO),
+    117 => modal(1.17, MELODIC_TOM),
+    118 => p(
+      // synth drum
       SINE,
       EnvSpec::adsr(0.002, 0.4, 0.0, 0.1),
       lp(1_500.0, 1.5, 0.5, 0.0),
@@ -1797,6 +2597,40 @@ mod sound_tests {
   }
 
   #[test]
+  fn saxophones_differ() {
+    // Same reed and bore model; the body resonances must set them apart.
+    for a in 64u8..=67 {
+      for b in a + 1..=67 {
+        let d = profile_distance(a, b);
+        assert!(d > 3.0, "saxophones {a} and {b} differ by only {d:.1} dB");
+      }
+    }
+  }
+
+  #[test]
+  fn oboe_is_reedy_and_english_horn_darker() {
+    // A narrow double-reed bore radiates its fundamental poorly: in the low
+    // register the 2nd–4th harmonics carry the tone.
+    let x = render(68, 62, 90, 1.0, 1.0);
+    let seg = &x[(0.35 * SR) as usize..(0.95 * SR) as usize];
+    let f = 440.0 * 2f32.powf((62.0 - 69.0) / 12.0);
+    let h = harmonics_db(seg, f, 4);
+    assert!(
+      h[0] < h[1].max(h[2]).max(h[3]) - 3.0,
+      "oboe D4 fundamental dominates: {h:?}"
+    );
+    let bright = |prog| {
+      let x = render(prog, 64, 90, 1.0, 1.0);
+      mean_freq(&x[(0.35 * SR) as usize..(0.95 * SR) as usize])
+    };
+    let (oboe, horn) = (bright(68), bright(69));
+    assert!(
+      horn < 0.85 * oboe,
+      "English horn {horn:.0} Hz vs oboe {oboe:.0} Hz"
+    );
+  }
+
+  #[test]
   fn tubular_bell_strike_tone_partials() {
     // The note's pitch is the strike tone, implied by modes near 2, 3 and 4
     // times it — those must dominate the actual fundamental.
@@ -1822,6 +2656,189 @@ mod sound_tests {
       let f = mean_freq(&x[..(0.3 * SR) as usize]);
       assert!(f > 500.0, "program {prog} is muffled: {f:.0} Hz");
     }
+  }
+
+  /// Fundamental by autocorrelation near `f` (parabolic peak refinement).
+  fn pitch_near(x: &[f32], f: f32) -> f32 {
+    let p = SR / f;
+    let (lo, hi) = ((p * 0.8) as usize, (p * 1.25) as usize + 2);
+    let n = x.len() - hi;
+    let ac: Vec<f32> = (lo..=hi)
+      .map(|lag| (0..n).map(|i| x[i] * x[i + lag]).sum())
+      .collect();
+    let mut b = 1;
+    for i in 1..ac.len() - 1 {
+      if ac[i] > ac[b] {
+        b = i;
+      }
+    }
+    let (y0, y1, y2) = (ac[b - 1], ac[b], ac[b + 1]);
+    let off = 0.5 * (y0 - y2) / (y0 - 2.0 * y1 + y2);
+    SR / ((lo + b) as f32 + off)
+  }
+
+  /// Level (dB re the strongest) of harmonics 1..=k of `f` in `x`.
+  fn harmonics_db(x: &[f32], f: f32, k: usize) -> Vec<f32> {
+    let mags: Vec<f32> = (1..=k)
+      .map(|h| {
+        let w = std::f32::consts::TAU * f * h as f32 / SR;
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (i, v) in x.iter().enumerate() {
+          let win = 0.5
+            - 0.5 * (std::f32::consts::TAU * i as f32 / x.len() as f32).cos();
+          re += v * win * (w * i as f32).cos();
+          im += v * win * (w * i as f32).sin();
+        }
+        (re * re + im * im).sqrt()
+      })
+      .collect();
+    let max = mags.iter().cloned().fold(1e-12, f32::max);
+    mags.iter().map(|m| 20.0 * (m / max).log10()).collect()
+  }
+
+  /// Bowed strings and winds oscillate by themselves, so they can fail to
+  /// start, lock onto an upper mode or drift off pitch. Across each
+  /// instrument's range, soft and loud: they must speak, on the fundamental,
+  /// in tune (vibrato averages out over the window).
+  #[test]
+  fn self_oscillating_instruments_speak_in_tune() {
+    let ranges: &[(u8, &[u8])] = &[
+      (40, &[55, 74, 93]), // violin
+      (41, &[48, 66, 84]), // viola
+      (42, &[36, 55, 76]), // cello
+      (43, &[28, 43, 60]), // contrabass
+      (48, &[36, 62, 91]), // string ensemble
+      (110, &[55, 91]),    // fiddle
+      (56, &[55, 82]),     // trumpet
+      (57, &[40, 72]),     // trombone
+      (58, &[29, 58]),     // tuba
+      (60, &[36, 77]),     // horn
+      (61, &[45, 79]),     // brass section
+      (64, &[57, 87]),     // soprano sax
+      (65, &[49, 81]),     // alto sax
+      (66, &[44, 76]),     // tenor sax
+      (67, &[36, 69]),     // baritone sax
+      (68, &[58, 91]),     // oboe
+      (69, &[52, 81]),     // English horn
+      (70, &[34, 75]),     // bassoon
+      (71, &[50, 91]),     // clarinet
+      (109, &[55, 74]),    // bagpipe
+      (111, &[60, 84]),    // shanai
+      (72, &[74, 100]),    // piccolo
+      (73, &[60, 96]),     // flute
+      (74, &[65, 98]),     // recorder
+      (75, &[60, 96]),     // pan flute
+      (76, &[60, 84]),     // blown bottle
+      (77, &[55, 88]),     // shakuhachi
+      (78, &[74, 100]),    // whistle
+      (79, &[60, 89]),     // ocarina
+    ];
+    for &(prog, notes) in ranges {
+      for &note in notes {
+        for vel in [35u8, 120] {
+          let x = render(prog, note, vel, 1.0, 1.0);
+          let seg = &x[(0.35 * SR) as usize..(0.95 * SR) as usize];
+          let f = 440.0 * 2f32.powf((note as f32 - 69.0) / 12.0);
+          let tag = format!("program {prog} note {note} vel {vel}");
+          assert!(rms(seg) > 1e-4, "{tag}: silent ({})", rms(seg));
+          let cents = 1200.0 * (pitch_near(seg, f) / f).log2();
+          assert!(cents.abs() < 12.0, "{tag}: {cents:+.1} cents");
+          // On its fundamental. The fundamental itself may be weak (a low
+          // oboe radiates it poorly), so look at what an upper register
+          // removes: an octave up leaves no odd harmonics, a twelfth up
+          // none of the first two.
+          let h = harmonics_db(seg, f, 6);
+          let odd = h[0].max(h[2]).max(h[4]);
+          assert!(odd > -15.0, "{tag}: octave up ({h:?})");
+          assert!(h[0].max(h[1]) > -15.0, "{tag}: twelfth up ({h:?})");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn saxophones_speak_promptly() {
+    // Until the reed oscillation builds up, all that sounds is breath noise;
+    // a slow build-up is heard as a hiss before every note.
+    // Near the bottom and the middle of each saxophone's range.
+    for (prog, notes) in [
+      (64u8, [57u8, 72]),
+      (65, [50, 65]),
+      (66, [45, 60]),
+      (67, [38, 53]),
+    ] {
+      for note in notes {
+        for vel in [35u8, 100] {
+          let x = render(prog, note, vel, 1.0, 1.0);
+          let steady = rms(&x[(0.5 * SR) as usize..(0.9 * SR) as usize]);
+          let early = rms(&x[(0.06 * SR) as usize..(0.08 * SR) as usize]);
+          let db = 20.0 * (early / steady).log10();
+          assert!(
+            db > -20.0,
+            "program {prog} note {note} vel {vel}: {db:.1} dB at 60–80 ms"
+          );
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn self_oscillating_instruments_stop() {
+    // After note-off the bow lifts / the breath stops and the instrument
+    // rings down to silence; nothing keeps itself going.
+    for prog in [40u8, 43, 48, 56, 58, 61, 65, 68, 71, 73, 75, 109] {
+      let x = render(prog, 52, 100, 0.5, 4.0);
+      let held = rms(&x[(0.3 * SR) as usize..(0.5 * SR) as usize]);
+      let tail = rms(&x[(3.5 * SR) as usize..]);
+      assert!(tail < held * 1e-3, "program {prog}: {held} → {tail}");
+    }
+  }
+
+  #[test]
+  fn bowed_strings_make_helmholtz_motion() {
+    // Stick–slip at the right bow force gives a sawtooth-like string
+    // velocity: the fundamental leads and the harmonics fall off gently —
+    // not a sine, and not the whistly multiple-slip octave.
+    for prog in [40u8, 42, 110] {
+      for note in [62u8, 74] {
+        let x = render(prog, note, 90, 1.0, 1.0);
+        let f = 440.0 * 2f32.powf((note as f32 - 69.0) / 12.0);
+        let h =
+          harmonics_db(&x[(0.4 * SR) as usize..(0.9 * SR) as usize], f, 4);
+        assert!(h[0] > -1.0, "program {prog} note {note}: {h:?}");
+        let upper = h[1].max(h[2]).max(h[3]);
+        assert!(upper > -20.0, "program {prog} note {note}: {h:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn brass_brightens_with_dynamics() {
+    for prog in [56u8, 57, 60] {
+      let soft =
+        mean_freq(&render(prog, 60, 35, 1.0, 0.8)[(0.3 * SR) as usize..]);
+      let loud =
+        mean_freq(&render(prog, 60, 127, 1.0, 0.8)[(0.3 * SR) as usize..]);
+      assert!(
+        loud > 1.8 * soft,
+        "program {prog}: pp {soft:.0} Hz, ff {loud:.0} Hz"
+      );
+    }
+  }
+
+  #[test]
+  fn clarinet_is_odd_and_saxophone_is_not() {
+    let f = 440.0 * 2f32.powf((60.0 - 69.0) / 12.0);
+    let seg = |p| render(p, 60, 100, 1.0, 1.0)[(0.4 * SR) as usize..].to_vec();
+    let cl = harmonics_db(&seg(71), f, 4);
+    let sx = harmonics_db(&seg(65), f, 4);
+    assert!(
+      cl[1] < cl[2] - 15.0,
+      "clarinet h2 {:.1} vs h3 {:.1}",
+      cl[1],
+      cl[2]
+    );
+    assert!(sx[1] > -15.0, "saxophone h2 {:.1}", sx[1]);
   }
 
   #[test]

@@ -1,3 +1,4 @@
+pub mod bowed;
 pub mod channel;
 pub mod drums;
 pub mod env;
@@ -8,6 +9,8 @@ pub mod patches;
 pub mod piano;
 pub mod reverb;
 pub mod voice;
+pub mod waveguide;
+pub mod wind;
 
 use channel::Channel;
 use reverb::Reverb;
@@ -73,6 +76,8 @@ impl Synth {
           ch.bend_semitones(),
           self.sample_clock,
         )
+      } else if p.bowed.is_some() || p.wind.is_some() {
+        Voice::new_waveguide(self.sr, channel, note, vel, &p, self.sample_clock)
       } else if p.modal.is_some() {
         Voice::new_modal(
           self.sr,

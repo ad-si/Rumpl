@@ -1,3 +1,4 @@
+use crate::synth::bowed::Bowed;
 use crate::synth::channel::Channel;
 use crate::synth::drums::DrumPatch;
 use crate::synth::env::Env;
@@ -7,6 +8,7 @@ use crate::synth::modal::Modal;
 use crate::synth::osc::{FmOp, Osc, Wave};
 use crate::synth::patches::{LfoTarget, Patch};
 use crate::synth::piano::Piano;
+use crate::synth::wind::Wind;
 
 pub fn midi_to_hz(note: f32) -> f32 {
   440.0 * (2.0_f32).powf((note - 69.0) / 12.0)
@@ -63,6 +65,8 @@ struct KsString {
   ap_y1: f32, // tuning all-pass output history
   ap_c: f32,  // all-pass coefficient for the fractional delay
   decay: f32, // per-loop feedback gain (< 1)
+  buzz: f32,  // buzzing-bridge length modulation (0 = plain string)
+  last: f32,  // previous output (bridge displacement) for the buzz
   mix: f32,
 }
 
@@ -83,6 +87,7 @@ impl KsString {
     pluck_pos: f32,
     noise: f32,
     magnetic: bool,
+    buzz: f32,
     mix: f32,
     velocity: f32,
   ) -> Self {
@@ -124,6 +129,8 @@ impl KsString {
       ap_y1: 0.0,
       ap_c: 0.0,
       decay,
+      buzz: buzz.max(0.0),
+      last: 0.0,
       mix,
     };
     s.tune(1.0);
@@ -217,7 +224,23 @@ impl KsString {
   #[inline]
   fn tick(&mut self) -> f32 {
     let len = self.buf.len();
-    let r = self.buf[(self.w + len - self.n) % len];
+    let r = if self.buzz > 0.0 {
+      // Buzzing bridge (jawari): while the string swings onto the curved
+      // bridge it wraps over it and its speaking length shortens, in
+      // proportion to the displacement there. The loop delay follows the
+      // signal, which folds energy up into the high partials for as long as
+      // the note is loud — the "zing" — and lets it sweep down as it decays.
+      let short = self.buzz * self.n as f32 * self.last.max(0.0);
+      let d = (self.n as f32 - short).max(2.0);
+      let i = d as usize;
+      let t = d - i as f32;
+      let a = self.buf[(self.w + len - i) % len];
+      let b = self.buf[(self.w + len - i - 1) % len];
+      a + t * (b - a)
+    } else {
+      self.buf[(self.w + len - self.n) % len]
+    };
+    self.last = r;
     // Loop low-pass: the string's frequency-dependent losses.
     let lp = self.b0 * r + self.b1 * self.lp_x1 + self.a1 * self.lp_y1;
     self.lp_x1 = r;
@@ -301,6 +324,14 @@ enum VoiceKind {
   },
   Piano(Box<Piano>),
   Modal(Box<Modal>),
+  Bowed {
+    model: Box<Bowed>,
+    filter: Option<Svf>,
+  },
+  Wind {
+    model: Box<Wind>,
+    filter: Option<Svf>,
+  },
 }
 
 #[derive(Clone, Debug)]
@@ -425,6 +456,7 @@ impl Voice {
           spec.pluck_pos,
           spec.noise,
           spec.magnetic,
+          spec.buzz,
           st.mix,
           velocity,
         )
@@ -527,6 +559,46 @@ impl Voice {
     }
   }
 
+  /// Bowed-string (`BowSpec`) or wind (`WindSpec`) waveguide voice. The
+  /// model owns its whole amplitude contour (bow speed / breath pressure).
+  pub fn new_waveguide(
+    sr: f32,
+    channel: u8,
+    note: u8,
+    velocity: f32,
+    patch: &Patch,
+    started_at: u64,
+  ) -> Self {
+    let filter = filter_state(patch, note, sr).map(|f| f.svf);
+    let kind = if let Some(spec) = patch.bowed {
+      VoiceKind::Bowed {
+        model: Box::new(Bowed::new(&spec, note, velocity, sr)),
+        filter,
+      }
+    } else {
+      let spec = patch
+        .wind
+        .expect("new_waveguide requires a bow or wind spec");
+      VoiceKind::Wind {
+        model: Box::new(Wind::new(&spec, note, velocity, sr)),
+        filter,
+      }
+    };
+    Self {
+      kind,
+      env: Env::new(patch.env, sr),
+      sr,
+      channel,
+      note,
+      velocity,
+      started_at,
+      released: false,
+      held_by_sustain: false,
+      patch_gain: patch.gain,
+      mod_phase: 0.0,
+    }
+  }
+
   pub fn new_drum(
     sr: f32,
     channel: u8,
@@ -593,6 +665,8 @@ impl Voice {
     match &mut self.kind {
       VoiceKind::Piano(p) => p.damp(),
       VoiceKind::Modal(m) => m.damp(),
+      VoiceKind::Bowed { model, .. } => model.release(),
+      VoiceKind::Wind { model, .. } => model.release(),
       _ => {}
     }
   }
@@ -608,6 +682,8 @@ impl Voice {
     match &self.kind {
       VoiceKind::Piano(p) => return p.is_silent(),
       VoiceKind::Modal(m) => return m.is_silent(),
+      VoiceKind::Bowed { model, .. } => return model.is_silent(),
+      VoiceKind::Wind { model, .. } => return model.is_silent(),
       _ => {}
     }
     if let VoiceKind::Plucked { energy, .. } = &self.kind {
@@ -804,9 +880,39 @@ impl Voice {
           out[i * 2 + 1] += v * gr;
         }
       }
+      VoiceKind::Bowed { model, filter } => {
+        let bend = 2f32.powf(channel.bend_semitones() / 12.0);
+        let wheel = channel.mod_wheel * MOD_WHEEL_VIBRATO;
+        for i in 0..frames {
+          let mut v = model.tick(bend, wheel);
+          if let Some(f) = filter.as_mut() {
+            v = f.tick(v);
+          }
+          let v = v * total_gain;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
+      VoiceKind::Wind { model, filter } => {
+        let bend = 2f32.powf(channel.bend_semitones() / 12.0);
+        let wheel = channel.mod_wheel * MOD_WHEEL_VIBRATO;
+        for i in 0..frames {
+          let mut v = model.tick(bend, wheel);
+          if let Some(f) = filter.as_mut() {
+            v = f.tick(v);
+          }
+          let v = v * total_gain;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
     }
   }
 }
+
+/// Extra vibrato depth (fractional pitch) at full mod wheel for the
+/// waveguide voices — about 30 cents.
+const MOD_WHEEL_VIBRATO: f32 = 0.018;
 
 fn filter_state(patch: &Patch, note: u8, sr: f32) -> Option<FilterState> {
   patch.filter.map(|fs| {
@@ -868,8 +974,9 @@ mod tests {
   #[test]
   fn plucked_string_is_in_tune_and_decays() {
     let sr = 44_100.0;
-    let mut s =
-      KsString::new(440.0, sr, 2.0, 0.12, 0.0, 0.13, 0.85, false, 1.0, 1.0);
+    let mut s = KsString::new(
+      440.0, sr, 2.0, 0.12, 0.0, 0.13, 0.85, false, 0.0, 1.0, 1.0,
+    );
     let n = 8192;
     let buf: Vec<f32> = (0..n).map(|_| s.tick()).collect();
 
@@ -922,7 +1029,8 @@ mod tests {
     // several samples; `tune` must compensate. Low E, 41.2 Hz.
     let sr = 44_100.0;
     let f = 41.203;
-    let mut s = KsString::new(f, sr, 3.0, 0.0, 0.1, 0.24, 0.0, false, 1.0, 1.0);
+    let mut s =
+      KsString::new(f, sr, 3.0, 0.0, 0.1, 0.24, 0.0, false, 0.0, 1.0, 1.0);
     let buf: Vec<f32> = (0..(2.0 * sr) as usize).map(|_| s.tick()).collect();
     let got = zc_freq(&buf[(0.5 * sr) as usize..], sr);
     let cents = 1200.0 * (got / f).log2();
@@ -946,7 +1054,8 @@ mod tests {
   fn plucked_string_follows_pitch_bend() {
     let sr = 44_100.0;
     let f = 110.0;
-    let mut s = KsString::new(f, sr, 4.0, 0.0, 0.1, 0.2, 0.0, true, 1.0, 1.0);
+    let mut s =
+      KsString::new(f, sr, 4.0, 0.0, 0.1, 0.2, 0.0, true, 0.0, 1.0, 1.0);
     let half = (0.6 * sr) as usize;
     let a: Vec<f32> = (0..half).map(|_| s.tick()).collect();
     s.set_bend(2f32.powf(2.0 / 12.0));

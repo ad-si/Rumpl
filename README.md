@@ -63,7 +63,11 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
   absolute sample indices via the tempo map.
 - A 64-voice synth maps each MIDI program to a static `Patch` (oscillator stack,
   ADSR, filter, LFO). Channel 10 uses a separate per-key drum patch table.
-  Harpsichord and pianos are physical models (plucked and struck strings).
+  Acoustic instruments are physical models instead: plucked strings
+  (Karplus-Strong: guitars, basses, harp, sitar, …), struck strings (pianos),
+  struck bars, tubes and membranes (mallets, bells, timpani, drums), bowed
+  strings and wind instruments (self-oscillating digital waveguides driven by
+  a bow, a reed, the lips or an air jet).
 - Every channel feeds a shared stereo room reverb (8-line feedback delay
   network, RT60 ≈ 1.9 s). The send level is MIDI CC91 (default 40, as in
   GM2/GS); a file can set CC91 to 0 for a dry channel.
