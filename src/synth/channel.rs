@@ -5,6 +5,7 @@ pub struct Channel {
   pub expression: f32, // CC11 0..1
   pub pan: f32,        // -1 (L) .. 1 (R)
   pub mod_wheel: f32,  // CC1 0..1
+  pub reverb: f32,     // CC91 reverb send 0..1
   pub sustain: bool,   // CC64
   pub pitch_bend: f32, // -1..1 (semitones range applied separately)
   pub bend_range: f32, // semitones, default 2
@@ -23,6 +24,8 @@ impl Channel {
       expression: 1.0,
       pan: 0.0,
       mod_wheel: 0.0,
+      // GM2 / GS default reverb send.
+      reverb: 40.0 / 127.0,
       sustain: false,
       pitch_bend: 0.0,
       bend_range: 2.0,

@@ -4,9 +4,12 @@ pub mod env;
 pub mod filter;
 pub mod osc;
 pub mod patches;
+pub mod piano;
+pub mod reverb;
 pub mod voice;
 
 use channel::Channel;
+use reverb::Reverb;
 use voice::Voice;
 
 const MAX_VOICES: usize = 64;
@@ -17,6 +20,10 @@ pub struct Synth {
   voices: Vec<Voice>,
   sample_clock: u64,
   pub master_gain: f32,
+  reverb: Reverb,
+  /// Per-channel dry mix and reverb send bus (interleaved stereo scratch).
+  channel_buf: Vec<f32>,
+  send_buf: Vec<f32>,
 }
 
 impl Synth {
@@ -28,6 +35,9 @@ impl Synth {
       voices: Vec::with_capacity(MAX_VOICES),
       sample_clock: 0,
       master_gain: 0.8,
+      reverb: Reverb::new(sr),
+      channel_buf: Vec::new(),
+      send_buf: Vec::new(),
     }
   }
 
@@ -52,7 +62,17 @@ impl Synth {
       Voice::new_drum(self.sr, channel, note, vel, &dp, self.sample_clock)
     } else {
       let p = patches::gm_patch(ch.program);
-      if p.pluck.is_some() {
+      if p.piano.is_some() {
+        Voice::new_piano(
+          self.sr,
+          channel,
+          note,
+          vel,
+          &p,
+          ch.bend_semitones(),
+          self.sample_clock,
+        )
+      } else if p.pluck.is_some() {
         Voice::new_plucked(
           self.sr,
           channel,
@@ -132,6 +152,7 @@ impl Synth {
         }
         7 => ch.volume = v,
         10 => ch.pan = v * 2.0 - 1.0,
+        91 => ch.reverb = v,
         11 => ch.expression = v,
         64 => {
           let on = value >= 64;
@@ -163,14 +184,30 @@ impl Synth {
 
   /// Render `frames` stereo frames into `out` (length `frames * 2`). Buffer is overwritten.
   pub fn render(&mut self, out: &mut [f32]) {
-    for s in out.iter_mut() {
-      *s = 0.0;
-    }
+    out.fill(0.0);
+    self.send_buf.clear();
+    self.send_buf.resize(out.len(), 0.0);
+    self.channel_buf.resize(out.len(), 0.0);
     let mg = self.master_gain;
-    for v in self.voices.iter_mut() {
-      let ch = &self.channels[v.channel as usize];
-      v.render_add(out, ch);
+    // Render channel by channel so each channel's mix can be sent to the
+    // reverb at its own CC91 level.
+    for (c, ch) in self.channels.iter().enumerate() {
+      if !self.voices.iter().any(|v| v.channel as usize == c) {
+        continue;
+      }
+      let buf = &mut self.channel_buf;
+      buf.fill(0.0);
+      for v in self.voices.iter_mut().filter(|v| v.channel as usize == c) {
+        v.render_add(buf, ch);
+      }
+      let send = ch.reverb;
+      for ((o, s), x) in out.iter_mut().zip(&mut self.send_buf).zip(buf.iter())
+      {
+        *o += *x;
+        *s += *x * send;
+      }
     }
+    self.reverb.process(&self.send_buf, out);
     for s in out.iter_mut() {
       *s *= mg;
       // Soft clip to avoid harsh distortion on dense passages.

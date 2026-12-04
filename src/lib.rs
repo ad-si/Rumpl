@@ -2,7 +2,7 @@
 //!
 //! `rumpl` renders Standard MIDI Files without any SoundFont or sample
 //! library: every instrument is synthesized from oscillators, envelopes,
-//! filters, FM, and Karplus-Strong plucked strings.
+//! filters, FM, Karplus-Strong plucked strings, and a modal piano model.
 //!
 //! The library entry points are:
 //!

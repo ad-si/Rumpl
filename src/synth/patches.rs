@@ -81,6 +81,19 @@ pub struct PluckSpec {
   pub damper: f32,    // note-off damping time in seconds
 }
 
+/// Parameters for a modal piano voice (see `synth::piano`). When a `Patch`
+/// carries one of these the synth builds a `VoiceKind::Piano`.
+#[derive(Clone, Copy, Debug)]
+pub struct PianoSpec {
+  pub decay: f32, // prompt-sound T60 at middle C, seconds (halves per 2 octaves up)
+  pub brightness: f32, // hammer hardness: shortens contact, raises brilliance
+  pub unison_cents: f32, // detune spread between the 2–3 strings of a key
+  pub strike_pos: f32, // hammer position as a fraction of string length
+  pub hammer: f32, // level of the hammer/action knock
+  pub damper: f32, // damper T60 at middle C, seconds
+  pub body: f32,  // level of the soundboard/frame knock at the attack
+}
+
 /// Two-operator FM: modulator/carrier ratio and modulation index in radians,
 /// both encoded as fixed-point ×10 to keep `const` evaluation simple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +124,7 @@ pub struct Patch {
   pub fm: Option<FmSpec>,
   pub gain: f32,
   pub pluck: Option<PluckSpec>,
+  pub piano: Option<PianoSpec>,
 }
 
 const fn p(
@@ -129,6 +143,7 @@ const fn p(
     fm,
     gain,
     pluck: None,
+    piano: None,
   }
 }
 
@@ -148,6 +163,22 @@ const fn plucked(
     fm: None,
     gain,
     pluck: Some(pluck),
+    piano: None,
+  }
+}
+
+/// Build a modal piano patch. As with `plucked`, `oscs`/`env` are an inert
+/// fallback; the voice is driven entirely by the `PianoSpec`.
+const fn piano(gain: f32, spec: PianoSpec) -> Patch {
+  Patch {
+    oscs: PIANO_OSC,
+    env: EnvSpec::adsr(0.001, 1.0, 0.0, 0.2),
+    filter: None,
+    lfo: None,
+    fm: None,
+    gain,
+    pluck: None,
+    piano: Some(spec),
   }
 }
 
@@ -182,10 +213,48 @@ const TRI: &[OscSpec] = &[OscSpec::new(Wave::Triangle, 0.0, 1.0)];
 const SAW: &[OscSpec] = &[OscSpec::new(Wave::Saw, 0.0, 1.0)];
 const SQR: &[OscSpec] = &[OscSpec::new(Wave::Square, 0.0, 1.0)];
 
-const PIANO_OSC: &[OscSpec] = &[
-  OscSpec::new(Wave::Triangle, -3.0, 0.7),
-  OscSpec::new(Wave::Sine, 3.0, 0.5),
-];
+// Inert oscillator fallback for the modal pianos.
+const PIANO_OSC: &[OscSpec] = &[OscSpec::new(Wave::Sine, 0.0, 1.0)];
+
+const PIANO_GRAND: PianoSpec = PianoSpec {
+  decay: 2.6,
+  brightness: 1.0,
+  unison_cents: 0.7,
+  strike_pos: 0.119,
+  hammer: 1.0,
+  damper: 0.36,
+  body: 0.7,
+};
+
+// Same instrument, harder (voiced-up) hammers.
+const PIANO_BRIGHT: PianoSpec = PianoSpec {
+  brightness: 1.5,
+  hammer: 1.2,
+  ..PIANO_GRAND
+};
+
+// Electric grand (CP-70 style): short strings read by pickups, so no
+// soundboard bloom — shorter sustain, brighter, more chorus between strings.
+const PIANO_ELECTRIC_GRAND: PianoSpec = PianoSpec {
+  decay: 1.6,
+  brightness: 1.3,
+  unison_cents: 2.5,
+  strike_pos: 0.1,
+  hammer: 0.5,
+  damper: 0.3,
+  body: 0.2, // pickups, no soundboard
+};
+
+// Honky-tonk: an upright whose unisons have drifted well apart.
+const PIANO_HONKY_TONK: PianoSpec = PianoSpec {
+  decay: 2.0,
+  brightness: 1.1,
+  unison_cents: 14.0,
+  strike_pos: 0.125,
+  hammer: 1.3,
+  damper: 0.4,
+  body: 1.3, // upright: boxy, knocky
+};
 
 const EP_OSC: &[OscSpec] = &[OscSpec::new(Wave::Sine, 0.0, 1.0)];
 
@@ -218,11 +287,6 @@ const SQR_TRI: &[OscSpec] = &[
 ];
 
 const NOISE_OSC: &[OscSpec] = &[OscSpec::new(Wave::Noise, 0.0, 1.0)];
-
-const HONKY_OSC: &[OscSpec] = &[
-  OscSpec::new(Wave::Triangle, -10.0, 0.6),
-  OscSpec::new(Wave::Triangle, 10.0, 0.6),
-];
 
 // Inert oscillator fallback for the harpsichord; the real voice is the
 // Karplus-Strong pluck below.
@@ -367,23 +431,10 @@ const DEFAULT_PATCH: Patch = p(
 const fn patch_for(prog: u8) -> Patch {
   match prog {
     // 0..7 — Pianos
-    0..=2 => p(
-      PIANO_OSC,
-      EnvSpec::adsr(0.002, 1.2, 0.0, 0.25),
-      lp(3_500.0, 0.7, 0.6, 0.4),
-      None,
-      None,
-      0.8,
-    ),
-    3 => p(
-      // honky-tonk: detune more
-      HONKY_OSC,
-      EnvSpec::adsr(0.002, 1.0, 0.0, 0.2),
-      lp(3_500.0, 0.7, 0.6, 0.4),
-      None,
-      None,
-      0.8,
-    ),
+    0 => piano(0.29, PIANO_GRAND),
+    1 => piano(0.29, PIANO_BRIGHT),
+    2 => piano(0.40, PIANO_ELECTRIC_GRAND),
+    3 => piano(0.46, PIANO_HONKY_TONK),
     4 | 5 => p(
       EP_OSC,
       EnvSpec::adsr(0.002, 1.5, 0.0, 0.3),

@@ -5,6 +5,7 @@ use crate::synth::env::EnvSpec;
 use crate::synth::filter::Svf;
 use crate::synth::osc::{FmOp, Osc, Wave};
 use crate::synth::patches::{LfoTarget, Patch};
+use crate::synth::piano::Piano;
 
 pub fn midi_to_hz(note: f32) -> f32 {
   440.0 * (2.0_f32).powf((note - 69.0) / 12.0)
@@ -183,6 +184,7 @@ enum VoiceKind {
     strings: Vec<KsString>,
     energy: f32, // peak follower for idle detection while a note is held
   },
+  Piano(Box<Piano>),
 }
 
 #[derive(Clone, Debug)]
@@ -329,6 +331,40 @@ impl Voice {
     }
   }
 
+  pub fn new_piano(
+    sr: f32,
+    channel: u8,
+    note: u8,
+    velocity: f32,
+    patch: &Patch,
+    bend_semitones: f32,
+    started_at: u64,
+  ) -> Self {
+    let spec = patch.piano.expect("new_piano requires a PianoSpec");
+    // The model owns its whole amplitude contour (decay and dampers), so the
+    // envelope is unused; it only exists to satisfy the shared voice struct.
+    let env = Env::new(patch.env, sr);
+    Self {
+      kind: VoiceKind::Piano(Box::new(Piano::new(
+        &spec,
+        note,
+        velocity,
+        bend_semitones,
+        sr,
+      ))),
+      env,
+      sr,
+      channel,
+      note,
+      velocity,
+      started_at,
+      released: false,
+      held_by_sustain: false,
+      patch_gain: patch.gain,
+      mod_phase: 0.0,
+    }
+  }
+
   pub fn new_drum(
     sr: f32,
     channel: u8,
@@ -386,19 +422,28 @@ impl Voice {
       self.held_by_sustain = true;
       return;
     }
+    self.release();
+  }
+
+  fn release(&mut self) {
     self.env.note_off();
     self.released = true;
+    if let VoiceKind::Piano(p) = &mut self.kind {
+      p.damp();
+    }
   }
 
   pub fn release_if_sustained(&mut self) {
     if self.held_by_sustain {
       self.held_by_sustain = false;
-      self.env.note_off();
-      self.released = true;
+      self.release();
     }
   }
 
   pub fn is_idle(&self) -> bool {
+    if let VoiceKind::Piano(p) = &self.kind {
+      return p.is_silent();
+    }
     if let VoiceKind::Plucked { energy, .. } = &self.kind {
       // A held string is retired once it rings out; a released one once the
       // damper envelope has closed.
@@ -548,6 +593,17 @@ impl Voice {
           *energy = (*energy * 0.9995).max(sample.abs());
           let amp = self.env.tick() * total_gain;
           let v = sample * amp;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
+      VoiceKind::Piano(p) => {
+        // Spread the keyboard across the stereo field around the channel pan.
+        let (gl, gr) = equal_power_pan(channel.pan + 0.35 * p.key_pan());
+        // Live pitch bend is not tracked (partials are fixed at note-on).
+        p.cull();
+        for i in 0..frames {
+          let v = p.tick() * total_gain;
           out[i * 2] += v * gl;
           out[i * 2 + 1] += v * gr;
         }
