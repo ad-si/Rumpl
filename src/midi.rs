@@ -23,6 +23,10 @@ pub struct Sequence {
   pub duration: f64,
 }
 
+/// Read and parse a Standard MIDI File into a [`Sequence`].
+///
+/// All tracks are merged and event times are converted to seconds using the
+/// file's tempo map.
 pub fn load(path: &std::path::Path) -> Result<Sequence> {
   let bytes = std::fs::read(path)
     .with_context(|| format!("reading {}", path.display()))?;

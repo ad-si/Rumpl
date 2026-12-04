@@ -16,6 +16,11 @@ use crate::synth::Synth;
 const RING_FRAMES: usize = 8_192; // ~185 ms at 44.1 kHz
 const BLOCK_FRAMES: usize = 256;
 
+/// Play `seq` in real time on the default audio output device.
+///
+/// Blocks until the sequence plus `tail_seconds` of release tail has
+/// finished playing. `gain` scales the master output (the CLI uses `0.8`).
+/// Requires the `play` feature.
 pub fn play(seq: Sequence, gain: f32, tail_seconds: f32) -> Result<()> {
   let host = cpal::default_host();
   let device = host

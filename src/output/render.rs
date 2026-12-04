@@ -7,6 +7,11 @@ use crate::synth::Synth;
 
 const BLOCK_FRAMES: usize = 512;
 
+/// Render `seq` offline to a 16-bit stereo WAV file at `out_path`.
+///
+/// `gain` scales the master output (the CLI uses `0.8`), and `tail_seconds`
+/// of audio are rendered after the sequence ends so released notes can ring
+/// out.
 pub fn render_to_wav(
   seq: &Sequence,
   out_path: &std::path::Path,

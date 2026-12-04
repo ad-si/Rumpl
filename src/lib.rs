@@ -1,3 +1,37 @@
+//! Sample-free General MIDI synthesizer.
+//!
+//! `rumpl` renders Standard MIDI Files without any SoundFont or sample
+//! library: every instrument is synthesized from oscillators, envelopes,
+//! filters, FM, and Karplus-Strong plucked strings.
+//!
+//! The library entry points are:
+//!
+//! - [`midi::load`] — parse a `.mid` file into a [`midi::Sequence`].
+//! - [`output::render::render_to_wav`] — render a sequence offline to WAV.
+//! - `output::play::play` — play a sequence in real time. Only available
+//!   with the `play` feature, which uses [cpal](https://crates.io/crates/cpal)
+//!   and on Linux needs the ALSA development headers (`libasound2-dev`).
+//!
+//! To use it as a library without the CLI dependencies:
+//!
+//! ```toml
+//! rumpl = { version = "0.2", default-features = false, features = ["play"] }
+//! ```
+//!
+//! ```no_run
+//! # fn main() -> anyhow::Result<()> {
+//! let seq = rumpl::midi::load(std::path::Path::new("song.mid"))?;
+//! rumpl::output::render::render_to_wav(
+//!   &seq,
+//!   std::path::Path::new("song.wav"),
+//!   44_100,
+//!   0.8,
+//!   3.0,
+//! )?;
+//! # Ok(())
+//! # }
+//! ```
+
 pub mod demo;
 pub mod midi;
 pub mod output;
