@@ -99,8 +99,16 @@ pub struct PluckSpec {
   pub strings: &'static [StringSpec],
   pub decay: f32, // ring time in seconds at middle C (scaled shorter for higher notes)
   pub damp: f32, // loop low-pass amount 0..0.5 — higher damps the highs faster (darker)
+  /// T60 in seconds of a 1 kHz partial, the same for every note (one-pole
+  /// loop filter; overrides `damp`). 0 = use the two-tap `damp` filter, whose
+  /// high-frequency loss per second shrinks with pitch — too little for bass.
+  pub hf_decay: f32,
   pub pluck_pos: f32, // 0..0.5 plucking point; shapes the comb colouration of the attack
   pub damper: f32,    // note-off damping time in seconds
+  pub noise: f32,     // pluck noise mixed into the initial string shape (chiff)
+  /// Magnetic pickup: output the string's velocity rather than its
+  /// displacement, so harmonics fall as 1/n instead of 1/n².
+  pub magnetic: bool,
 }
 
 /// Parameters for a modal piano voice (see `synth::piano`). When a `Patch`
@@ -399,7 +407,10 @@ const PLUCK_HARPSI: PluckSpec = PluckSpec {
   decay: 1.6,
   damp: 0.03,
   pluck_pos: 0.15,
+  hf_decay: 0.0,
   damper: 0.08,
+  noise: 0.85,
+  magnetic: false,
 };
 
 const ACCORDION_OSC: &[OscSpec] = &[
@@ -631,7 +642,10 @@ const PLUCK_CLAV: PluckSpec = PluckSpec {
   decay: 1.4,
   damp: 0.02,
   pluck_pos: 0.06,
+  hf_decay: 0.0,
   damper: 0.02,
+  noise: 0.85,
+  magnetic: false,
 };
 
 // Hammered dulcimer: courses of three unison strings hit with light wooden
@@ -659,7 +673,10 @@ const PLUCK_DULCIMER: PluckSpec = PluckSpec {
   decay: 4.0,
   damp: 0.1,
   pluck_pos: 0.1,
+  hf_decay: 0.0,
   damper: 1.5,
+  noise: 0.85,
+  magnetic: false,
 };
 
 const PLUCK_NYLON: PluckSpec = PluckSpec {
@@ -667,7 +684,10 @@ const PLUCK_NYLON: PluckSpec = PluckSpec {
   decay: 2.5,
   damp: 0.3,
   pluck_pos: 0.18,
+  hf_decay: 0.0,
   damper: 0.12,
+  noise: 0.85,
+  magnetic: false,
 };
 
 const PLUCK_STEEL: PluckSpec = PluckSpec {
@@ -675,7 +695,10 @@ const PLUCK_STEEL: PluckSpec = PluckSpec {
   decay: 3.5,
   damp: 0.15,
   pluck_pos: 0.13,
+  hf_decay: 0.0,
   damper: 0.12,
+  noise: 0.85,
+  magnetic: false,
 };
 
 // Electric guitars: solid body, so the string rings long and its tone is
@@ -686,7 +709,10 @@ const PLUCK_JAZZ: PluckSpec = PluckSpec {
   decay: 3.0,
   damp: 0.15,
   pluck_pos: 0.25, // neck pickup region, thumb/pick near the neck
+  hf_decay: 0.0,
   damper: 0.1,
+  noise: 0.85,
+  magnetic: false,
 };
 
 // Clean (chorused): a second, slightly detuned copy of the string stands in
@@ -709,7 +735,10 @@ const PLUCK_CLEAN: PluckSpec = PluckSpec {
   decay: 3.5,
   damp: 0.04,
   pluck_pos: 0.12,
+  hf_decay: 0.0,
   damper: 0.1,
+  noise: 0.85,
+  magnetic: false,
 };
 
 // Palm-muted: the hand on the bridge kills the highs and the ring.
@@ -718,7 +747,10 @@ const PLUCK_MUTED: PluckSpec = PluckSpec {
   decay: 0.3,
   damp: 0.3,
   pluck_pos: 0.15,
+  hf_decay: 0.0,
   damper: 0.05,
+  noise: 0.85,
+  magnetic: false,
 };
 
 const PLUCK_DRIVEN: PluckSpec = PluckSpec {
@@ -726,7 +758,10 @@ const PLUCK_DRIVEN: PluckSpec = PluckSpec {
   decay: 6.0,
   damp: 0.05,
   pluck_pos: 0.14,
+  hf_decay: 0.0,
   damper: 0.08,
+  noise: 0.85,
+  magnetic: false,
 };
 
 // Natural harmonic at the 12th fret: the string sounds an octave up with
@@ -742,7 +777,110 @@ const PLUCK_HARMONICS: PluckSpec = PluckSpec {
   decay: 3.0,
   damp: 0.12,
   pluck_pos: 0.25,
+  hf_decay: 0.0,
   damper: 0.15,
+  noise: 0.85,
+  magnetic: false,
+};
+
+// Basses: long, heavy strings. The fundamental sustains for seconds while
+// the upper partials die within a fraction of one (`hf_decay`), so the note
+// opens with a bright attack and settles into a round, dark tone. The tone
+// stage after the string stands in for the pickup and amp (or, for the
+// upright, the body).
+
+// Upright (pizzicato jazz bass): plucked with the side of the finger well up
+// the string — a soft, round attack (little chiff) and a dark tone that
+// blooms and sustains rather than thumping and dying away.
+const PLUCK_UPRIGHT: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 3.0,
+  damp: 0.0,
+  hf_decay: 0.25,
+  pluck_pos: 0.3,
+  damper: 0.12,
+  noise: 0.1,
+  magnetic: false,
+};
+
+// Fingered electric: roundwound steel plucked by fingertips between the
+// pickups — warm, long sustain, and the upper partials ring on for a while
+// rather than dying straight away.
+const PLUCK_FINGER: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 3.0,
+  damp: 0.0,
+  hf_decay: 0.8,
+  pluck_pos: 0.2,
+  damper: 0.1,
+  noise: 0.2,
+  magnetic: true,
+};
+
+// Picked electric: a plectrum near the bridge — brighter, with a click.
+const PLUCK_PICK: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 2.4,
+  damp: 0.0,
+  hf_decay: 0.7,
+  pluck_pos: 0.09,
+  damper: 0.06,
+  noise: 0.85,
+  magnetic: true,
+};
+
+// Fretless: the string stops on the fingertip instead of a fret, so the upper
+// mids hang on and sing ("mwah") — even longer `hf_decay`, plucked near the
+// bridge for a nasal tone, a resonant tone stage, and a faint second string a
+// few cents sharp for the slightly loose intonation of a fretless.
+const FRETLESS_STRINGS: &[StringSpec] = &[
+  StringSpec {
+    detune_cents: 0.0,
+    octave: 0,
+    mix: 1.0,
+  },
+  StringSpec {
+    detune_cents: 4.0,
+    octave: 0,
+    mix: 0.25,
+  },
+];
+
+const PLUCK_FRETLESS: PluckSpec = PluckSpec {
+  strings: FRETLESS_STRINGS,
+  decay: 3.5,
+  damp: 0.0,
+  hf_decay: 1.5,
+  pluck_pos: 0.12,
+  damper: 0.1,
+  noise: 0.1,
+  magnetic: true,
+};
+
+// Slap (thumb): the string is struck right at the end of the neck and
+// smacks the frets — bright, percussive, sharp click.
+const PLUCK_SLAP: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 1.8,
+  damp: 0.0,
+  hf_decay: 0.5,
+  pluck_pos: 0.05,
+  damper: 0.05,
+  noise: 1.0,
+  magnetic: true,
+};
+
+// Pop: the string is pulled away and snapped back onto the frets — even
+// brighter and more metallic than the thumb.
+const PLUCK_POP: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 1.8,
+  damp: 0.0,
+  hf_decay: 0.8,
+  pluck_pos: 0.035,
+  damper: 0.05,
+  noise: 1.0,
+  magnetic: true,
 };
 
 // ---- organs --------------------------------------------------------------
@@ -1029,34 +1167,25 @@ const fn patch_for(prog: u8) -> Patch {
       plucked(SAW, 0.9, PLUCK_HARMONICS).with_filter(lp(5_000.0, 0.8, 0.0, 0.0))
     }
 
-    // 32..39 — Bass
-    32 | 33 => p(
-      // acoustic / fingered
-      TRI,
-      EnvSpec::adsr(0.005, 0.6, 0.3, 0.1),
-      lp(1_500.0, 0.9, 0.5, 0.6),
-      None,
-      None,
-      0.8,
-    ),
-    34 | 35 => p(
-      // picked / fretless
-      SAW,
-      EnvSpec::adsr(0.005, 0.5, 0.3, 0.1),
-      lp(1_400.0, 1.0, 0.5, 0.6),
-      None,
-      None,
-      0.7,
-    ),
-    36 | 37 => p(
-      // slap
-      SAW,
-      EnvSpec::adsr(0.002, 0.3, 0.1, 0.05),
-      lp(2_000.0, 1.5, 0.6, 0.7),
-      None,
-      None,
-      0.7,
-    ),
+    // 32..39 — Bass (32–37 Karplus-Strong strings)
+    32 => {
+      plucked(TRI, 0.85, PLUCK_UPRIGHT).with_filter(lp(1_100.0, 0.9, 0.0, 0.0))
+    }
+    33 => {
+      plucked(TRI, 0.9, PLUCK_FINGER).with_filter(lp(1_400.0, 1.6, 0.0, 0.0))
+    }
+    34 => plucked(SAW, 1.8, PLUCK_PICK)
+      .with_filter(lp(3_500.0, 1.0, 0.0, 0.0))
+      .with_drive(1.2),
+    35 => {
+      plucked(TRI, 1.0, PLUCK_FRETLESS).with_filter(lp(1_000.0, 2.4, 0.0, 0.0))
+    }
+    36 => plucked(SAW, 2.0, PLUCK_SLAP)
+      .with_filter(lp(5_000.0, 0.8, 0.0, 0.0))
+      .with_drive(1.5),
+    37 => plucked(SAW, 1.6, PLUCK_POP)
+      .with_filter(lp(6_000.0, 1.2, 0.0, 0.0))
+      .with_drive(2.0),
     38 | 39 => p(
       // synth bass 1/2
       SQR,
@@ -1692,6 +1821,41 @@ mod sound_tests {
       assert!(late > early * 0.05, "program {prog} died: {early} → {late}");
       let f = mean_freq(&x[..(0.3 * SR) as usize]);
       assert!(f > 500.0, "program {prog} is muffled: {f:.0} Hz");
+    }
+  }
+
+  #[test]
+  fn basses_are_plucked_strings() {
+    // Acoustic, finger, pick, fretless, slap, pop at E1 and E2: a string, not
+    // a held synth tone — a bright attack that darkens, and a decaying level.
+    for prog in 32u8..=37 {
+      for note in [28u8, 40] {
+        let x = render(prog, note, 100, 2.0, 1.5);
+        let seg = |a: f32, b: f32| &x[(a * SR) as usize..(b * SR) as usize];
+        let (attack, body) =
+          (mean_freq(seg(0.0, 0.05)), mean_freq(seg(0.3, 0.5)));
+        // The upright's finger pluck is soft: it darkens, but gently.
+        let contrast = if prog == 32 { 1.2 } else { 1.5 };
+        assert!(
+          attack > contrast * body,
+          "program {prog} note {note}: attack {attack:.0} Hz vs body {body:.0} Hz"
+        );
+        let (early, late) = (rms(seg(0.0, 0.3)), rms(seg(1.0, 1.3)));
+        assert!(
+          late < early * 0.5,
+          "program {prog} note {note} does not decay: {early} → {late}"
+        );
+      }
+    }
+    // Electric basses (magnetic pickups) keep strong low harmonics; a lone
+    // fundamental is the filtered-synth sound this replaces.
+    for prog in 33u8..=37 {
+      let p = harmonic_profile(prog, 40);
+      let (h2, h3) = (p[3], p[5]); // 2·f0, 3·f0 (half-harmonic bins)
+      assert!(
+        h2 > -12.0 && h3 > -20.0,
+        "program {prog}: h2 {h2:.1}, h3 {h3:.1} dB"
+      );
     }
   }
 }

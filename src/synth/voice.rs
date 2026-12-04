@@ -40,38 +40,161 @@ struct FilterState {
 }
 
 /// One string rank of a Karplus-Strong plucked-string voice: a delay line whose
-/// length sets the pitch, fed back through a damping loop filter and a tuning
-/// all-pass for fractional-sample pitch accuracy. The buffer is seeded at note
-/// creation with a filtered noise burst — that burst *is* the pluck.
+/// length sets the pitch, fed back through a first-order loop low-pass (the
+/// string's frequency-dependent losses) and a tuning all-pass for
+/// fractional-sample pitch accuracy. The buffer is seeded at note creation
+/// with the initial string shape — that shape *is* the pluck. The delay length
+/// can be changed while the string rings, so pitch bend is tracked.
 #[derive(Clone, Debug)]
 struct KsString {
   buf: Vec<f32>,
-  idx: usize,
-  lp_x1: f32, // previous delay-line read (loop low-pass state)
+  w: usize,  // write position
+  n: usize,  // integer part of the loop delay
+  freq: f32, // unbent fundamental
+  bend: f32, // pitch factor the delay is currently tuned to
+  sr: f32,
+  // Loop filter y = b0·x + b1·x₋₁ + a1·y₋₁ (unity DC gain).
+  b0: f32,
+  b1: f32,
+  a1: f32,
+  lp_x1: f32,
+  lp_y1: f32,
   ap_x1: f32, // tuning all-pass input history
   ap_y1: f32, // tuning all-pass output history
   ap_c: f32,  // all-pass coefficient for the fractional delay
   decay: f32, // per-loop feedback gain (< 1)
-  damp: f32,  // loop low-pass amount, 0..0.5
   mix: f32,
 }
 
+/// How far below its note-on pitch a string can be bent (delay headroom).
+const KS_MAX_BEND_DOWN: f32 = 4.0;
+
+/// Reference frequency for `PluckSpec::hf_decay`.
+const KS_HF_REF: f32 = 1_000.0;
+
 impl KsString {
+  #[allow(clippy::too_many_arguments)]
   fn new(
     freq: f32,
     sr: f32,
     decay_time: f32,
     damp: f32,
+    hf_decay: f32,
     pluck_pos: f32,
+    noise: f32,
+    magnetic: bool,
     mix: f32,
     velocity: f32,
   ) -> Self {
-    let damp = damp.clamp(0.0, 0.49);
-    // Total loop delay must equal one period. The two-tap loop filter
-    // contributes `damp` samples of delay; the rest is split into an integer
-    // delay line plus a fractional all-pass.
-    let period = (sr / freq.max(1.0)).max(2.0);
-    let target = (period - damp).max(2.0);
+    let freq = freq.max(1.0);
+    let mut decay = decay_gain(freq, decay_time);
+    let (b0, b1, a1) = if hf_decay > 0.0 {
+      // One-pole loop low-pass whose loss at `KS_HF_REF` makes that partial
+      // fall 60 dB in `hf_decay` seconds whatever the note: real strings lose
+      // their highs at a rate set by frequency, not by the number of trips
+      // round the loop. (The two-tap filter barely touches a bass string's
+      // upper partials, which then ring on buzzy and metallic.) A heavily
+      // damped loop also loses a little at the fundamental; the feedback
+      // gain makes that up so `decay_time` still holds for f0.
+      let target = decay;
+      let mut a = 0.0;
+      for _ in 0..3 {
+        a = one_pole_for_loss(freq, sr, hf_decay, decay);
+        decay = (target / one_pole_gain(a, freq, sr)).min(0.999_95);
+      }
+      (1.0 - a, 0.0, a)
+    } else {
+      let d = damp.clamp(0.0, 0.49);
+      (1.0 - d, d, 0.0)
+    };
+
+    let mut s = Self {
+      buf: Vec::new(),
+      w: 0,
+      n: 2,
+      freq,
+      bend: 1.0,
+      sr,
+      b0,
+      b1,
+      a1,
+      lp_x1: 0.0,
+      lp_y1: 0.0,
+      ap_x1: 0.0,
+      ap_y1: 0.0,
+      ap_c: 0.0,
+      decay,
+      mix,
+    };
+    s.tune(1.0);
+    let n = s.n;
+    let cap = ((sr / freq) * KS_MAX_BEND_DOWN) as usize + 4;
+    s.buf = vec![0.0f32; cap.max(n + 4)];
+    s.w = n;
+
+    // Excitation: the initial string shape is a triangle peaking at the
+    // plucking point. Its modal spectrum is sin(n·π·p)/n² — a strong
+    // fundamental with a gentle roll-off and the pluck-position comb built in,
+    // which is what a real pluck looks like. Some noise is mixed in for the
+    // plectrum/finger chiff, and the whole thing is low-passed by velocity so
+    // harder plucks are brighter.
+    let p = pluck_pos.clamp(0.02, 0.5);
+    let buf = &mut s.buf[..n];
+    // A magnetic pickup senses velocity: the string loop is linear, so
+    // differentiating the initial shape (a triangle → a rectangular pulse,
+    // harmonics ∝ sin(n·π·p)/n) is the same as differentiating the output.
+    // Scaled to unit peak like the triangle.
+    let mut rng = 0x9E37_79B9u32 ^ (n as u32).wrapping_mul(2_654_435_761);
+    for (i, v) in buf.iter_mut().enumerate() {
+      let x = i as f32 / n as f32;
+      let shape = if magnetic {
+        if x <= p { 1.0 - p } else { -p }
+      } else if x <= p {
+        x / p
+      } else {
+        (1.0 - x) / (1.0 - p)
+      };
+      rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+      let white = ((rng >> 8) as f32 / 8_388_608.0) - 1.0;
+      *v = shape + noise * white;
+    }
+    // Velocity-dependent brightness, then remove the triangle's DC offset so the
+    // loop stays centred (a DC step would just thump and decay).
+    let alpha = 0.72 + 0.28 * velocity.clamp(0.0, 1.0);
+    let mut lp = 0.0f32;
+    for v in buf.iter_mut() {
+      lp += alpha * (*v - lp);
+      *v = lp;
+    }
+    let mean = buf.iter().sum::<f32>() / n as f32;
+    let mut peak = 1e-6f32;
+    for v in buf.iter_mut() {
+      *v -= mean;
+      peak = peak.max(v.abs());
+    }
+    for v in buf.iter_mut() {
+      *v /= peak;
+    }
+    s
+  }
+
+  /// Set the loop delay for the pitch `freq · bend`. The loop filter's phase
+  /// delay at that pitch is subtracted so the string stays in tune; the rest
+  /// is split into an integer delay plus a fractional all-pass.
+  fn tune(&mut self, bend: f32) {
+    let f = self.freq * bend;
+    let period = (self.sr / f).max(2.0);
+    let w = std::f32::consts::TAU * f / self.sr;
+    // Phase of H(e^{jw}) = (b0 + b1·e^{-jw}) / (1 − a1·e^{-jw}).
+    let num = (-self.b1 * w.sin()).atan2(self.b0 + self.b1 * w.cos());
+    let den = (self.a1 * w.sin()).atan2(1.0 - self.a1 * w.cos());
+    let filter_delay = -(num - den) / w;
+    let max = if self.buf.is_empty() {
+      f32::MAX
+    } else {
+      (self.buf.len() - 2) as f32
+    };
+    let target = (period - filter_delay).clamp(2.0, max);
     let mut n = target.floor() as usize;
     let mut frac = target - n as f32;
     // Keep the all-pass delay away from 0, where it is ill-conditioned.
@@ -79,73 +202,58 @@ impl KsString {
       n -= 1;
       frac += 1.0;
     }
-    let ap_c = (1.0 - frac) / (1.0 + frac);
+    self.n = n;
+    self.ap_c = (1.0 - frac) / (1.0 + frac);
+    self.bend = bend;
+  }
 
-    // Excitation: the initial string shape is a triangle peaking at the
-    // plucking point. Its modal spectrum is sin(n·π·p)/n² — a strong
-    // fundamental with a gentle roll-off and the pluck-position comb built in,
-    // which is what a real pluck looks like. A little noise is mixed in for the
-    // plectrum chiff, and the whole thing is low-passed by velocity so harder
-    // plucks are brighter.
-    const NOISE_AMT: f32 = 0.85;
-    let p = pluck_pos.clamp(0.02, 0.5);
-    let mut buf = vec![0.0f32; n];
-    let mut rng = 0x9E37_79B9u32 ^ (n as u32).wrapping_mul(2_654_435_761);
-    for (i, s) in buf.iter_mut().enumerate() {
-      let x = i as f32 / n as f32;
-      let tri = if x <= p { x / p } else { (1.0 - x) / (1.0 - p) };
-      rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-      let white = ((rng >> 8) as f32 / 8_388_608.0) - 1.0;
-      *s = tri + NOISE_AMT * white;
-    }
-    // Velocity-dependent brightness, then remove the triangle's DC offset so the
-    // loop stays centred (a DC step would just thump and decay).
-    let alpha = 0.72 + 0.28 * velocity.clamp(0.0, 1.0);
-    let mut lp = 0.0f32;
-    for s in buf.iter_mut() {
-      lp += alpha * (*s - lp);
-      *s = lp;
-    }
-    let mean = buf.iter().sum::<f32>() / n as f32;
-    let mut peak = 1e-6f32;
-    for s in buf.iter_mut() {
-      *s -= mean;
-      peak = peak.max(s.abs());
-    }
-    for s in buf.iter_mut() {
-      *s /= peak;
-    }
-
-    Self {
-      buf,
-      idx: 0,
-      lp_x1: 0.0,
-      ap_x1: 0.0,
-      ap_y1: 0.0,
-      ap_c,
-      decay: decay_gain(freq, decay_time),
-      damp,
-      mix,
+  /// Follow a pitch-bend change (no-op when the bend is unchanged).
+  fn set_bend(&mut self, bend: f32) {
+    if bend != self.bend {
+      self.tune(bend);
     }
   }
 
   #[inline]
   fn tick(&mut self) -> f32 {
-    let r = self.buf[self.idx];
-    // Two-tap weighted average: the loop low-pass that damps high harmonics.
-    let lp = (1.0 - self.damp) * r + self.damp * self.lp_x1;
+    let len = self.buf.len();
+    let r = self.buf[(self.w + len - self.n) % len];
+    // Loop low-pass: the string's frequency-dependent losses.
+    let lp = self.b0 * r + self.b1 * self.lp_x1 + self.a1 * self.lp_y1;
     self.lp_x1 = r;
+    self.lp_y1 = lp;
     // First-order all-pass for fractional-sample tuning.
     let ap = self.ap_c * lp + self.ap_x1 - self.ap_c * self.ap_y1;
     self.ap_x1 = lp;
     self.ap_y1 = ap;
-    self.buf[self.idx] = ap * self.decay;
-    self.idx += 1;
-    if self.idx >= self.buf.len() {
-      self.idx = 0;
+    self.buf[self.w] = ap * self.decay;
+    self.w += 1;
+    if self.w >= len {
+      self.w = 0;
     }
     r
   }
+}
+
+/// Coefficient `a` of the unity-DC one-pole low-pass (1−a)/(1−a·z⁻¹) that,
+/// together with the per-pass `decay`, makes a `KS_HF_REF` partial of a
+/// string at `freq` fall 60 dB in `hf_decay` seconds.
+fn one_pole_for_loss(freq: f32, sr: f32, hf_decay: f32, decay: f32) -> f32 {
+  let passes = freq * hf_decay;
+  let g = ((0.001f32).powf(1.0 / passes) / decay).clamp(0.0, 0.999_999);
+  // |H|² = (1−a)² / ((1−a)² + 2a(1−cos w)) = g²  →  (1−a)² = k·a.
+  let w = std::f32::consts::TAU * KS_HF_REF.min(sr * 0.45) / sr;
+  let k = 2.0 * (1.0 - w.cos()) * g * g / (1.0 - g * g).max(1e-9);
+  // a² − (2+k)·a + 1 = 0, smaller root.
+  let b = 2.0 + k;
+  ((b - (b * b - 4.0).max(0.0).sqrt()) / 2.0).clamp(0.0, 0.995)
+}
+
+/// Magnitude of the one-pole (1−a)/(1−a·z⁻¹) at `freq`.
+fn one_pole_gain(a: f32, freq: f32, sr: f32) -> f32 {
+  let w = std::f32::consts::TAU * freq / sr;
+  let one = 1.0 - a;
+  one / (one * one + 2.0 * a * (1.0 - w.cos())).sqrt()
 }
 
 /// Per-loop feedback gain so the fundamental decays ~60 dB in `decay_time` s.
@@ -187,6 +295,7 @@ enum VoiceKind {
   Plucked {
     strings: Vec<KsString>,
     energy: f32, // peak follower for idle detection while a note is held
+    bend0: f32,  // pitch bend (semitones) the strings were plucked at
     filter: Option<Svf>, // static pickup / cabinet tone
     drive: Option<Drive>,
   },
@@ -307,7 +416,18 @@ impl Voice {
         let f = base_freq
           * detune_factor(st.detune_cents)
           * (2.0_f32).powi(st.octave);
-        KsString::new(f, sr, ring, spec.damp, spec.pluck_pos, st.mix, velocity)
+        KsString::new(
+          f,
+          sr,
+          ring,
+          spec.damp,
+          spec.hf_decay,
+          spec.pluck_pos,
+          spec.noise,
+          spec.magnetic,
+          st.mix,
+          velocity,
+        )
       })
       .collect();
 
@@ -322,6 +442,7 @@ impl Voice {
       kind: VoiceKind::Plucked {
         strings,
         energy: 1.0,
+        bend0: bend_semitones,
         filter: filter_state(patch, note, sr).map(|f| f.svf),
         drive: Drive::new(patch.drive),
       },
@@ -628,6 +749,7 @@ impl Voice {
       VoiceKind::Plucked {
         strings,
         energy,
+        bend0,
         filter,
         drive,
       } => {
@@ -637,8 +759,12 @@ impl Voice {
         } else {
           1.0
         };
-        // Pitch is fixed by the delay-line length at note-on, so live pitch
-        // bend is not tracked here (harpsichords cannot bend anyway).
+        // Pitch bend retunes the delay lines (once per block, like the
+        // oscillator voices).
+        let bend = 2f32.powf((channel.bend_semitones() - *bend0) / 12.0);
+        for s in strings.iter_mut() {
+          s.set_bend(bend);
+        }
         for i in 0..frames {
           let mut sample = 0.0;
           for s in strings.iter_mut() {
@@ -742,7 +868,8 @@ mod tests {
   #[test]
   fn plucked_string_is_in_tune_and_decays() {
     let sr = 44_100.0;
-    let mut s = KsString::new(440.0, sr, 2.0, 0.12, 0.13, 1.0, 1.0);
+    let mut s =
+      KsString::new(440.0, sr, 2.0, 0.12, 0.0, 0.13, 0.85, false, 1.0, 1.0);
     let n = 8192;
     let buf: Vec<f32> = (0..n).map(|_| s.tick()).collect();
 
@@ -775,5 +902,62 @@ mod tests {
       late < early,
       "string did not decay (early {early}, late {late})"
     );
+  }
+
+  /// Fundamental from interpolated positive-going zero crossings.
+  fn zc_freq(x: &[f32], sr: f32) -> f32 {
+    let mut times = Vec::new();
+    for i in 1..x.len() {
+      if x[i - 1] < 0.0 && x[i] >= 0.0 {
+        times.push((i - 1) as f32 + x[i - 1] / (x[i - 1] - x[i]));
+      }
+    }
+    let n = times.len() - 1;
+    n as f32 * sr / (times[n] - times[0])
+  }
+
+  #[test]
+  fn damped_bass_string_is_in_tune() {
+    // A heavily damped one-pole loop (upright bass) delays the fundamental by
+    // several samples; `tune` must compensate. Low E, 41.2 Hz.
+    let sr = 44_100.0;
+    let f = 41.203;
+    let mut s = KsString::new(f, sr, 3.0, 0.0, 0.1, 0.24, 0.0, false, 1.0, 1.0);
+    let buf: Vec<f32> = (0..(2.0 * sr) as usize).map(|_| s.tick()).collect();
+    let got = zc_freq(&buf[(0.5 * sr) as usize..], sr);
+    let cents = 1200.0 * (got / f).log2();
+    assert!(cents.abs() < 3.0, "f0 = {got} Hz ({cents:+.1} cents)");
+    // …and its fundamental still rings for the requested time.
+    let rms = |w: &[f32]| {
+      (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt()
+    };
+    let (a, b) = (
+      rms(&buf[(0.5 * sr) as usize..(0.6 * sr) as usize]),
+      rms(&buf[(1.5 * sr) as usize..(1.6 * sr) as usize]),
+    );
+    let db_per_s = 20.0 * (a / b).log10();
+    assert!(
+      (db_per_s - 20.0).abs() < 4.0,
+      "fundamental decays {db_per_s:.1} dB/s, want 20"
+    );
+  }
+
+  #[test]
+  fn plucked_string_follows_pitch_bend() {
+    let sr = 44_100.0;
+    let f = 110.0;
+    let mut s = KsString::new(f, sr, 4.0, 0.0, 0.1, 0.2, 0.0, true, 1.0, 1.0);
+    let half = (0.6 * sr) as usize;
+    let a: Vec<f32> = (0..half).map(|_| s.tick()).collect();
+    s.set_bend(2f32.powf(2.0 / 12.0));
+    let b: Vec<f32> = (0..half).map(|_| s.tick()).collect();
+    let (fa, fb) = (zc_freq(&a[half / 2..], sr), zc_freq(&b[half / 2..], sr));
+    let cents = 1200.0 * (fb / fa).log2();
+    assert!(
+      (cents - 200.0).abs() < 5.0,
+      "bend moved {fa} → {fb} Hz ({cents:.1} cents)"
+    );
+    let down = 1200.0 * (fa / f).log2();
+    assert!(down.abs() < 3.0, "unbent f0 {fa} Hz");
   }
 }
