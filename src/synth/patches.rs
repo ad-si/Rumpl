@@ -8,6 +8,9 @@ pub struct OscSpec {
   pub detune_cents: f32,
   pub mix: f32,
   pub octave: i32,
+  /// T60 in seconds of this oscillator's own decay on top of the patch
+  /// envelope (organ percussion, key click, chiff); 0 = sustained.
+  pub decay: f32,
 }
 
 impl OscSpec {
@@ -17,6 +20,7 @@ impl OscSpec {
       detune_cents,
       mix,
       octave: 0,
+      decay: 0.0,
     }
   }
 
@@ -31,6 +35,24 @@ impl OscSpec {
       detune_cents,
       mix,
       octave,
+      decay: 0.0,
+    }
+  }
+
+  /// A percussive partial: like `at`, but dying away with T60 `decay` s.
+  pub const fn perc(
+    wave: Wave,
+    detune_cents: f32,
+    mix: f32,
+    octave: i32,
+    decay: f32,
+  ) -> Self {
+    Self {
+      wave,
+      detune_cents,
+      mix,
+      octave,
+      decay,
     }
   }
 }
@@ -94,6 +116,40 @@ pub struct PianoSpec {
   pub body: f32,  // level of the soundboard/frame knock at the attack
 }
 
+/// One vibration mode of a struck bar/tube/tine (see `synth::modal`).
+#[derive(Clone, Copy, Debug)]
+pub struct Mode {
+  pub ratio: f32, // frequency relative to the note's pitch
+  pub level: f32, // amplitude before the mallet low-pass
+  pub decay: f32, // T60 relative to `ModalSpec::decay`
+}
+
+const fn mode(ratio: f32, level: f32, decay: f32) -> Mode {
+  Mode {
+    ratio,
+    level,
+    decay,
+  }
+}
+
+/// Parameters for a modal (struck bar / tube / tine) voice. When a `Patch`
+/// carries one of these the synth builds a `VoiceKind::Modal`.
+#[derive(Clone, Copy, Debug)]
+pub struct ModalSpec {
+  pub modes: &'static [Mode],
+  pub decay: f32, // T60 of a `decay: 1.0` mode at middle C, seconds
+  pub key_decay: f32, // T60 scales by 2^(-key_decay) per octave up
+  pub corner: f32, // mallet low-pass corner at mf, Hz
+  pub hardness: f32, // how strongly the corner follows velocity
+  pub click: f32, // mallet contact noise level
+  pub onset: f32, // attack ramp time constant, seconds
+  pub spread_cents: f32, // split each mode into a beating doublet (0 = off)
+  pub pickup: f32, // magnetic-pickup nonlinearity (Rhodes bark), 0 = off
+  pub damper: f32, // T60 after note-off, seconds; 0 = undamped
+  pub tremolo_hz: f32,
+  pub tremolo_depth: f32, // 0..1 amplitude dip
+}
+
 /// Two-operator FM: modulator/carrier ratio and modulation index in radians,
 /// both encoded as fixed-point ×10 to keep `const` evaluation simple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +181,22 @@ pub struct Patch {
   pub gain: f32,
   pub pluck: Option<PluckSpec>,
   pub piano: Option<PianoSpec>,
+  pub modal: Option<ModalSpec>,
+  /// Soft-clipping drive (tanh) before the filter, for tonal and plucked
+  /// voices; 0 = clean.
+  pub drive: f32,
+}
+
+impl Patch {
+  /// Same patch with a filter (for plucked voices: a static pickup/cabinet
+  /// tone filter after the string).
+  const fn with_filter(self, filter: Option<FilterSpec>) -> Self {
+    Self { filter, ..self }
+  }
+
+  const fn with_drive(self, drive: f32) -> Self {
+    Self { drive, ..self }
+  }
 }
 
 const fn p(
@@ -144,6 +216,8 @@ const fn p(
     gain,
     pluck: None,
     piano: None,
+    modal: None,
+    drive: 0.0,
   }
 }
 
@@ -164,6 +238,8 @@ const fn plucked(
     gain,
     pluck: Some(pluck),
     piano: None,
+    modal: None,
+    drive: 0.0,
   }
 }
 
@@ -179,6 +255,25 @@ const fn piano(gain: f32, spec: PianoSpec) -> Patch {
     gain,
     pluck: None,
     piano: Some(spec),
+    modal: None,
+    drive: 0.0,
+  }
+}
+
+/// Build a modal (struck bar / tube / tine) patch. As with `piano`,
+/// `oscs`/`env` are an inert fallback.
+const fn modal(gain: f32, spec: ModalSpec) -> Patch {
+  Patch {
+    oscs: SINE,
+    env: EnvSpec::adsr(0.001, 1.0, 0.0, 0.2),
+    filter: None,
+    lfo: None,
+    fm: None,
+    gain,
+    pluck: None,
+    piano: None,
+    modal: Some(spec),
+    drive: 0.0,
   }
 }
 
@@ -256,14 +351,6 @@ const PIANO_HONKY_TONK: PianoSpec = PianoSpec {
   body: 1.3, // upright: boxy, knocky
 };
 
-const EP_OSC: &[OscSpec] = &[OscSpec::new(Wave::Sine, 0.0, 1.0)];
-
-const ORGAN_OSC: &[OscSpec] = &[
-  OscSpec::at(Wave::Sine, 0.0, 0.7, 0), // 8'
-  OscSpec::at(Wave::Sine, 0.0, 0.5, 1), // 4'
-  OscSpec::at(Wave::Sine, 0.0, 0.3, 2), // 2'
-];
-
 const STRING_OSC: &[OscSpec] = &[
   OscSpec::new(Wave::Saw, -7.0, 0.6),
   OscSpec::new(Wave::Saw, 7.0, 0.6),
@@ -339,6 +426,390 @@ const FIFTHS_OSC: &[OscSpec] = &[
 const CRYSTAL_OSC: &[OscSpec] = &[
   OscSpec::new(Wave::Sine, 0.0, 0.6),
   OscSpec::at(Wave::Sine, 700.0, 0.4, 0),
+];
+
+// ---- electric pianos -----------------------------------------------------
+
+// Rhodes: a tine + tone bar read by a magnetic pickup. The tine itself is
+// almost a pure tone; a short inharmonic ping marks the strike and the
+// pickup's asymmetric nonlinearity adds the even-harmonic "bark" that grows
+// with velocity and fades with the note.
+const EP_RHODES: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(2.0, 0.06, 0.5),  // tone bar
+    mode(7.2, 0.10, 0.04), // tine ping
+  ],
+  decay: 5.0,
+  key_decay: 0.5,
+  corner: 3_000.0,
+  hardness: 0.6,
+  click: 0.02,
+  onset: 0.0015,
+  spread_cents: 0.0,
+  pickup: 1.2,
+  damper: 0.15,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// DX-style FM electric piano: glassier, harmonic overtones that decay into a
+// sine, a bright "tine" transient high up, and a chorus between two detuned
+// copies of every partial. No pickup bark.
+const EP_FM: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(2.0, 0.45, 0.5),
+    mode(3.0, 0.2, 0.3),
+    mode(4.0, 0.1, 0.2),
+    mode(5.0, 0.05, 0.12),
+    mode(14.0, 0.25, 0.03),
+  ],
+  decay: 4.0,
+  key_decay: 0.5,
+  corner: 5_000.0,
+  hardness: 0.8,
+  click: 0.0,
+  onset: 0.001,
+  spread_cents: 7.0,
+  pickup: 0.0,
+  damper: 0.2,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// ---- chromatic percussion ------------------------------------------------
+
+// Celesta: felt hammers on steel plates over wooden resonators — nearly a
+// pure tone with a faint metallic shimmer; keyboard dampers.
+const CELESTA: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(2.76, 0.07, 0.3),
+    mode(5.40, 0.02, 0.12),
+  ],
+  decay: 2.0,
+  key_decay: 0.5,
+  corner: 2_500.0,
+  hardness: 0.5,
+  click: 0.03,
+  onset: 0.002,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.25,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Glockenspiel: hard mallets on untuned steel bars (free-free beam ratios).
+// Undamped; upper modes rolled off so the top octave doesn't sting.
+const GLOCKENSPIEL: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(2.76, 0.35, 0.4),
+    mode(5.40, 0.12, 0.18),
+    mode(8.93, 0.04, 0.08),
+  ],
+  decay: 4.0,
+  key_decay: 0.4,
+  corner: 5_000.0,
+  hardness: 0.6,
+  click: 0.05,
+  onset: 0.0008,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Vibraphone: aluminium bars tuned 1:4:10, soft yarn mallets, long sustain,
+// damper bar, and the motor-driven resonator discs' tremolo.
+const VIBRAPHONE: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(4.0, 0.10, 0.2),
+    mode(10.0, 0.02, 0.06),
+  ],
+  decay: 5.0,
+  key_decay: 0.5,
+  corner: 2_000.0,
+  hardness: 0.6,
+  click: 0.03,
+  onset: 0.003,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.5,
+  tremolo_hz: 5.5,
+  tremolo_depth: 0.3,
+};
+
+// Marimba: rosewood bars tuned 1:4:10 (in practice ~1:3.9:9.2) over tube
+// resonators. Rubber/yarn mallets; the resonator-supported fundamental rings,
+// the overtones die almost at once. Undamped.
+const MARIMBA: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(3.93, 0.30, 0.18),
+    mode(9.2, 0.08, 0.07),
+  ],
+  decay: 1.4,
+  key_decay: 0.8,
+  corner: 1_800.0,
+  hardness: 0.8,
+  click: 0.1,
+  onset: 0.0015,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Xylophone: hard mallets on rosewood bars tuned 1:3 (a twelfth), short ring.
+const XYLOPHONE: ModalSpec = ModalSpec {
+  modes: &[
+    mode(1.0, 1.0, 1.0),
+    mode(3.0, 0.40, 0.4),
+    mode(6.1, 0.12, 0.2),
+    mode(10.4, 0.04, 0.1),
+  ],
+  decay: 0.8,
+  key_decay: 0.6,
+  corner: 4_000.0,
+  hardness: 1.0,
+  click: 0.25,
+  onset: 0.0005,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// Tubular bells: a free-free tube's modes go as (2n+1)², and the pitch you
+// hear (the strike tone) is an octave below the 4th mode, implied by modes
+// 4–6 standing near 2:3:4. So the modes sit at (2n+1)²/81·2 × the note:
+// 0.62, 1.21, 2, 2.99, 4.17, 5.56, 7.14. Long ring, slowly beating
+// doublets (the tube is never perfectly round), a hard-mallet clang.
+const TUBULAR_BELLS: ModalSpec = ModalSpec {
+  modes: &[
+    mode(0.617, 0.20, 1.3),
+    mode(1.210, 0.45, 1.15),
+    mode(2.000, 1.00, 1.0),
+    mode(2.988, 0.80, 0.8),
+    mode(4.173, 0.55, 0.6),
+    mode(5.556, 0.30, 0.45),
+    mode(7.136, 0.15, 0.3),
+  ],
+  decay: 7.0,
+  key_decay: 0.4,
+  corner: 5_000.0,
+  hardness: 0.6,
+  click: 0.12,
+  onset: 0.0008,
+  spread_cents: 0.5,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+// ---- struck and plucked strings ------------------------------------------
+
+const ONE_STRING: &[StringSpec] = &[StringSpec {
+  detune_cents: 0.0,
+  octave: 0,
+  mix: 1.0,
+}];
+
+// Clavinet: a hammer tip strikes the string right next to its end, so the
+// spectrum is bright and nasal; a yarn damper silences it the moment the key
+// rises. Two pickups under the strings give the band-passed "quack".
+const PLUCK_CLAV: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 1.4,
+  damp: 0.02,
+  pluck_pos: 0.06,
+  damper: 0.02,
+};
+
+// Hammered dulcimer: courses of three unison strings hit with light wooden
+// hammers, slightly out of tune with each other, and no dampers.
+const DULCIMER_STRINGS: &[StringSpec] = &[
+  StringSpec {
+    detune_cents: 0.0,
+    octave: 0,
+    mix: 1.0,
+  },
+  StringSpec {
+    detune_cents: 3.0,
+    octave: 0,
+    mix: 0.9,
+  },
+  StringSpec {
+    detune_cents: -2.5,
+    octave: 0,
+    mix: 0.8,
+  },
+];
+
+const PLUCK_DULCIMER: PluckSpec = PluckSpec {
+  strings: DULCIMER_STRINGS,
+  decay: 4.0,
+  damp: 0.1,
+  pluck_pos: 0.1,
+  damper: 1.5,
+};
+
+const PLUCK_NYLON: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 2.5,
+  damp: 0.3,
+  pluck_pos: 0.18,
+  damper: 0.12,
+};
+
+const PLUCK_STEEL: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 3.5,
+  damp: 0.15,
+  pluck_pos: 0.13,
+  damper: 0.12,
+};
+
+// Electric guitars: solid body, so the string rings long and its tone is
+// set by the pickup (a resonant low-pass from the coil's inductance) and,
+// for the driven sounds, the amp's clipping and the speaker cabinet.
+const PLUCK_JAZZ: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 3.0,
+  damp: 0.15,
+  pluck_pos: 0.25, // neck pickup region, thumb/pick near the neck
+  damper: 0.1,
+};
+
+// Clean (chorused): a second, slightly detuned copy of the string stands in
+// for the chorus pedal.
+const CLEAN_STRINGS: &[StringSpec] = &[
+  StringSpec {
+    detune_cents: 0.0,
+    octave: 0,
+    mix: 1.0,
+  },
+  StringSpec {
+    detune_cents: 6.0,
+    octave: 0,
+    mix: 0.35,
+  },
+];
+
+const PLUCK_CLEAN: PluckSpec = PluckSpec {
+  strings: CLEAN_STRINGS,
+  decay: 3.5,
+  damp: 0.04,
+  pluck_pos: 0.12,
+  damper: 0.1,
+};
+
+// Palm-muted: the hand on the bridge kills the highs and the ring.
+const PLUCK_MUTED: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 0.3,
+  damp: 0.3,
+  pluck_pos: 0.15,
+  damper: 0.05,
+};
+
+const PLUCK_DRIVEN: PluckSpec = PluckSpec {
+  strings: ONE_STRING,
+  decay: 6.0,
+  damp: 0.05,
+  pluck_pos: 0.14,
+  damper: 0.08,
+};
+
+// Natural harmonic at the 12th fret: the string sounds an octave up with
+// only its even partials, chime-like and soft-edged.
+const HARMONIC_STRINGS: &[StringSpec] = &[StringSpec {
+  detune_cents: 0.0,
+  octave: 1,
+  mix: 1.0,
+}];
+
+const PLUCK_HARMONICS: PluckSpec = PluckSpec {
+  strings: HARMONIC_STRINGS,
+  decay: 3.0,
+  damp: 0.12,
+  pluck_pos: 0.25,
+  damper: 0.15,
+};
+
+// ---- organs --------------------------------------------------------------
+//
+// Hammond drawbars as (octave, cents) above the 8' fundamental:
+// 16' (-1), 5⅓' (0, +702), 8' (0), 4' (1), 2⅔' (1, +702), 2' (2),
+// 1⅗' (2, +386), 1⅓' (2, +702), 1' (3). Each drawbar step is ~3 dB.
+
+// Key click: the contacts closing on nine busbars at once.
+const fn click(mix: f32) -> OscSpec {
+  OscSpec::perc(Wave::Noise, 0.0, mix, 0, 0.012)
+}
+
+// "88 8000 000" — the full, round jazz/gospel registration.
+const DRAWBAR_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Sine, 0.0, 1.0, -1),
+  OscSpec::at(Wave::Sine, 702.0, 1.0, 0),
+  OscSpec::at(Wave::Sine, 0.0, 1.0, 0),
+  OscSpec::at(Wave::Sine, 0.0, 0.25, 1),
+  click(0.08),
+];
+
+// "00 8000 000" + third-harmonic percussion (fast decay): the bright,
+// plucky attack of the classic percussive organ.
+const PERC_ORGAN_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Sine, 0.0, 0.35, -1),
+  OscSpec::at(Wave::Sine, 0.0, 1.0, 0),
+  OscSpec::at(Wave::Sine, 0.0, 0.5, 1),
+  OscSpec::perc(Wave::Sine, 702.0, 1.6, 1, 0.45),
+  click(0.12),
+];
+
+// "88 8888 888" — every drawbar out, for an overdriven Leslie'd rock organ.
+const ROCK_ORGAN_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Sine, 0.0, 1.0, -1),
+  OscSpec::at(Wave::Sine, 702.0, 1.0, 0),
+  OscSpec::at(Wave::Sine, 0.0, 1.0, 0),
+  OscSpec::at(Wave::Sine, 0.0, 0.8, 1),
+  OscSpec::at(Wave::Sine, 702.0, 0.6, 1),
+  OscSpec::at(Wave::Sine, 0.0, 0.6, 2),
+  OscSpec::at(Wave::Sine, 386.0, 0.35, 2),
+  OscSpec::at(Wave::Sine, 702.0, 0.35, 2),
+  OscSpec::at(Wave::Sine, 0.0, 0.35, 3),
+  click(0.1),
+];
+
+// Pipe organ principal chorus: 16' bourdon, 8' principal, 4' octave,
+// 2⅔' twelfth, 2' fifteenth and a mixture rank. Independent pipes are never
+// exactly in tune, hence the small detunes; flue pipes "chiff" as they speak.
+const CHURCH_ORGAN_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Sine, 0.0, 0.45, -1),
+  OscSpec::at(Wave::Saw, 0.0, 0.7, 0),
+  OscSpec::at(Wave::Triangle, 1.5, 0.6, 0),
+  OscSpec::at(Wave::Triangle, -1.2, 0.5, 1),
+  OscSpec::at(Wave::Triangle, 703.0, 0.3, 1),
+  OscSpec::at(Wave::Triangle, 0.8, 0.3, 2),
+  OscSpec::at(Wave::Sine, 701.0, 0.15, 2),
+  OscSpec::perc(Wave::Noise, 0.0, 0.08, 0, 0.06),
+];
+
+// Reed organ / harmonium: free reeds — a buzzy, odd-heavy tone, with a
+// second set of reeds tuned slightly sharp (voix céleste) beating against
+// the first. No vibrato (that is the accordion's).
+const REED_ORGAN_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Square, 0.0, 0.6),
+  OscSpec::new(Wave::Saw, 4.0, 0.5),
+  OscSpec::at(Wave::Saw, -2.0, 0.2, 1),
 ];
 
 // ---- patch table ---------------------------------------------------------
@@ -435,40 +906,27 @@ const fn patch_for(prog: u8) -> Patch {
     1 => piano(0.29, PIANO_BRIGHT),
     2 => piano(0.40, PIANO_ELECTRIC_GRAND),
     3 => piano(0.46, PIANO_HONKY_TONK),
-    4 | 5 => p(
-      EP_OSC,
-      EnvSpec::adsr(0.002, 1.5, 0.0, 0.3),
-      lp(4_000.0, 0.7, 0.4, 0.3),
-      None,
-      Some(FmSpec::new(10, 30)),
-      0.7,
-    ),
+    4 => modal(0.45, EP_RHODES),
+    5 => modal(0.75, EP_FM),
     6 => plucked(
       // harpsichord: physically modelled plucked string (Karplus-Strong)
       HARPSI_OSC,
       0.9,
       PLUCK_HARPSI,
     ),
-    7 => p(
-      // clavi
-      SAW,
-      EnvSpec::adsr(0.002, 0.4, 0.0, 0.1),
-      lp(3_000.0, 1.0, 0.7, 0.5),
-      None,
-      None,
-      0.7,
-    ),
+    7 => plucked(SAW, 2.0, PLUCK_CLAV)
+      .with_filter(Some(FilterSpec {
+        mode: FilterMode::Band,
+        cutoff: 1_100.0,
+        res: 0.6,
+        key_track: 0.5,
+        env_amount: 0.0,
+      }))
+      .with_drive(1.5),
 
     // 8..15 — Chromatic percussion
-    8 | 9 => p(
-      // celesta / glockenspiel
-      SINE,
-      EnvSpec::adsr(0.001, 1.5, 0.0, 0.5),
-      None,
-      None,
-      Some(FmSpec::new(30, 25)),
-      0.7,
-    ),
+    8 => modal(0.7, CELESTA),
+    9 => modal(0.6, GLOCKENSPIEL),
     10 => p(
       // music box
       TRI,
@@ -478,56 +936,53 @@ const fn patch_for(prog: u8) -> Patch {
       Some(FmSpec::new(50, 20)),
       0.7,
     ),
-    11 | 12 => p(
-      // vibraphone / marimba
-      SINE,
-      EnvSpec::adsr(0.002, 1.5, 0.0, 0.5),
-      None,
-      Some(LfoSpec {
-        rate: 5.0,
-        depth: 0.05,
-        target: LfoTarget::Amp,
-        delay: 0.1,
-      }),
-      Some(FmSpec::new(40, 15)),
-      0.7,
-    ),
-    13 | 14 => p(
-      // xylophone / tubular bells
-      SINE,
-      EnvSpec::adsr(0.001, 1.0, 0.0, 0.3),
-      None,
-      None,
-      Some(FmSpec::new(35, 30)),
-      0.7,
-    ),
-    15 => p(
-      // dulcimer
-      TRI,
-      EnvSpec::adsr(0.001, 1.2, 0.0, 0.3),
-      lp(4_000.0, 0.7, 0.6, 0.0),
-      None,
-      None,
-      0.7,
-    ),
+    11 => modal(0.7, VIBRAPHONE),
+    12 => modal(1.2, MARIMBA),
+    13 => modal(1.2, XYLOPHONE),
+    14 => modal(0.75, TUBULAR_BELLS),
+    15 => plucked(TRI, 1.3, PLUCK_DULCIMER),
 
     // 16..23 — Organs
-    16..=18 => p(
-      ORGAN_OSC,
-      EnvSpec::adsr(0.01, 0.05, 0.95, 0.05),
+    16 => p(
+      DRAWBAR_OSC,
+      EnvSpec::adsr(0.005, 0.05, 1.0, 0.03),
+      None,
+      vibrato(0.8, 0.004, 0.0), // Leslie on slow (chorale)
+      None,
+      0.48,
+    ),
+    17 => p(
+      PERC_ORGAN_OSC,
+      EnvSpec::adsr(0.003, 0.05, 1.0, 0.02),
       None,
       None,
       None,
       0.6,
     ),
-    19 | 20 => p(
-      // church/reed organ
-      ORGAN_OSC,
-      EnvSpec::adsr(0.05, 0.1, 0.95, 0.15),
-      lp(3_500.0, 0.7, 0.5, 0.0),
+    18 => p(
+      ROCK_ORGAN_OSC,
+      EnvSpec::adsr(0.005, 0.05, 1.0, 0.03),
+      lp(5_000.0, 0.7, 0.0, 0.0), // Leslie horn / speaker roll-off
+      vibrato(6.7, 0.003, 0.0),   // Leslie on fast (tremolo)
+      None,
+      0.33,
+    )
+    .with_drive(3.0),
+    19 => p(
+      CHURCH_ORGAN_OSC,
+      EnvSpec::adsr(0.06, 0.1, 1.0, 0.25),
+      lp(4_500.0, 0.7, 0.3, 0.0),
       None,
       None,
-      0.6,
+      0.8,
+    ),
+    20 => p(
+      REED_ORGAN_OSC,
+      EnvSpec::adsr(0.05, 0.1, 0.95, 0.12),
+      lp(2_000.0, 1.1, 0.5, 0.0),
+      None,
+      None,
+      0.4,
     ),
     21 | 22 => p(
       // accordion / harmonica
@@ -548,43 +1003,31 @@ const fn patch_for(prog: u8) -> Patch {
       0.6,
     ),
 
-    // 24..31 — Guitars
-    24 | 25 => p(
-      // nylon / steel
-      TRI,
-      EnvSpec::adsr(0.005, 1.0, 0.0, 0.2),
-      lp(2_500.0, 0.7, 0.6, 0.5),
-      None,
-      None,
-      0.7,
-    ),
-    26 | 27 => p(
-      // jazz / clean
-      SAW,
-      EnvSpec::adsr(0.005, 0.8, 0.0, 0.2),
-      lp(2_500.0, 0.8, 0.6, 0.5),
-      None,
-      None,
-      0.6,
-    ),
-    28 | 29 => p(
-      // muted / overdriven
-      SAW,
-      EnvSpec::adsr(0.005, 0.4, 0.2, 0.1),
-      lp(1_800.0, 1.5, 0.5, 0.5),
-      None,
-      None,
-      0.6,
-    ),
-    30 | 31 => p(
-      // distortion / harmonics
-      SAW,
-      EnvSpec::adsr(0.01, 1.5, 0.7, 0.2),
-      lp(2_500.0, 2.0, 0.5, 0.4),
-      None,
-      None,
-      0.5,
-    ),
+    // 24..31 — Guitars (Karplus-Strong strings)
+    24 => {
+      plucked(TRI, 1.0, PLUCK_NYLON).with_filter(lp(3_500.0, 0.7, 0.5, 0.0))
+    }
+    25 => {
+      plucked(TRI, 0.9, PLUCK_STEEL).with_filter(lp(6_000.0, 0.7, 0.5, 0.0))
+    }
+    26 => plucked(SAW, 0.8, PLUCK_JAZZ)
+      .with_filter(lp(2_200.0, 0.9, 0.0, 0.0))
+      .with_drive(1.2),
+    27 => {
+      plucked(SAW, 0.9, PLUCK_CLEAN).with_filter(lp(4_500.0, 1.4, 0.0, 0.0))
+    }
+    28 => plucked(SAW, 1.4, PLUCK_MUTED)
+      .with_filter(lp(2_500.0, 0.9, 0.0, 0.0))
+      .with_drive(1.5),
+    29 => plucked(SAW, 0.45, PLUCK_DRIVEN)
+      .with_filter(lp(4_000.0, 1.0, 0.0, 0.0))
+      .with_drive(6.0),
+    30 => plucked(SAW, 0.35, PLUCK_DRIVEN)
+      .with_filter(lp(3_500.0, 1.2, 0.0, 0.0))
+      .with_drive(18.0),
+    31 => {
+      plucked(SAW, 0.9, PLUCK_HARMONICS).with_filter(lp(5_000.0, 0.8, 0.0, 0.0))
+    }
 
     // 32..39 — Bass
     32 | 33 => p(
@@ -1111,6 +1554,144 @@ mod tests {
       let pa = gm_patch(prog);
       assert!(!pa.oscs.is_empty(), "program {prog} has no oscillators");
       assert!(pa.gain > 0.0, "program {prog} has zero gain");
+    }
+  }
+}
+
+#[cfg(test)]
+mod sound_tests {
+  use crate::synth::Synth;
+
+  const SR: f32 = 44_100.0;
+
+  /// Render one note of `program` (held for `hold` s) and return the mono mix.
+  fn render(
+    program: u8,
+    note: u8,
+    velocity: u8,
+    hold: f32,
+    len: f32,
+  ) -> Vec<f32> {
+    let mut s = Synth::new(SR);
+    s.channels[0].reverb = 0.0;
+    s.program_change(0, program);
+    s.note_on(0, note, velocity);
+    let mut out = Vec::new();
+    let block = 512;
+    let mut buf = vec![0.0f32; block * 2];
+    let total = (len * SR) as usize;
+    let off = (hold * SR) as usize;
+    let mut n = 0;
+    while n < total {
+      if n <= off && off < n + block {
+        s.note_off(0, note);
+      }
+      s.render(&mut buf);
+      out.extend(buf.chunks(2).map(|f| 0.5 * (f[0] + f[1])));
+      n += block;
+    }
+    out
+  }
+
+  fn rms(x: &[f32]) -> f32 {
+    (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+  }
+
+  /// Power-weighted mean frequency, from the first difference: a sine at f
+  /// has rms(diff)/rms(x) = 2·sin(π·f/sr).
+  fn mean_freq(x: &[f32]) -> f32 {
+    let d: Vec<f32> = x.windows(2).map(|w| w[1] - w[0]).collect();
+    let r = (rms(&d) / rms(x).max(1e-9) / 2.0).min(1.0);
+    r.asin() * SR / std::f32::consts::PI
+  }
+
+  /// Level (dB re the strongest) of the half-harmonics k·f/2, k = 1..=16, of
+  /// a held note — catches sub-octave (16') ranks as well as overtones.
+  fn harmonic_profile(program: u8, note: u8) -> Vec<f32> {
+    let x = render(program, note, 100, 1.0, 0.6);
+    let seg = &x[(0.1 * SR) as usize..(0.5 * SR) as usize];
+    let f0 = 440.0 * 2f32.powf((note as f32 - 69.0) / 12.0);
+    let mags: Vec<f32> = (1..=16)
+      .map(|k| {
+        let w = std::f32::consts::TAU * f0 * k as f32 / 2.0 / SR;
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (i, v) in seg.iter().enumerate() {
+          let ph = w * i as f32;
+          re += v * ph.cos();
+          im += v * ph.sin();
+        }
+        (re * re + im * im).sqrt()
+      })
+      .collect();
+    let max = mags.iter().cloned().fold(1e-12, f32::max);
+    mags
+      .iter()
+      .map(|m| (20.0 * (m / max).log10()).max(-60.0))
+      .collect()
+  }
+
+  fn profile_distance(a: u8, b: u8) -> f32 {
+    let (pa, pb) = (harmonic_profile(a, 60), harmonic_profile(b, 60));
+    pa.iter().zip(&pb).map(|(x, y)| (x - y).abs()).sum::<f32>()
+      / pa.len() as f32
+  }
+
+  #[test]
+  fn mallets_are_not_shrill() {
+    // Celesta, glockenspiel, vibraphone, marimba, xylophone at C6, ff: the
+    // sound's power-weighted mean frequency stays near the fundamental
+    // (1047 Hz) rather than up in the ear's most sensitive 2–5 kHz band.
+    for prog in [8u8, 9, 11, 12, 13] {
+      let x = render(prog, 84, 127, 0.5, 0.5);
+      let f = mean_freq(&x);
+      assert!(f < 1_500.0, "program {prog}: mean frequency {f:.0} Hz");
+    }
+  }
+
+  #[test]
+  fn electric_pianos_differ() {
+    let d = profile_distance(4, 5);
+    assert!(
+      d > 4.0,
+      "EP1 and EP2 harmonic profiles differ by only {d:.1} dB"
+    );
+  }
+
+  #[test]
+  fn organs_differ() {
+    for a in 16u8..=20 {
+      for b in a + 1..=20 {
+        let d = profile_distance(a, b);
+        assert!(d > 4.0, "organs {a} and {b} differ by only {d:.1} dB");
+      }
+    }
+  }
+
+  #[test]
+  fn tubular_bell_strike_tone_partials() {
+    // The note's pitch is the strike tone, implied by modes near 2, 3 and 4
+    // times it — those must dominate the actual fundamental.
+    let p = harmonic_profile(14, 72);
+    let (h2, h4, h6, h8) = (p[1], p[3], p[5], p[7]);
+    assert!(h4 > h2 + 6.0, "2·f0 {h4:.1} dB vs f0 {h2:.1} dB");
+    assert!(h6 > h2, "≈3·f0 {h6:.1} dB vs f0 {h2:.1} dB");
+    assert!(
+      h8 < h4,
+      "4·f0 sits at 4.17×, not on the harmonic: {h8:.1} dB"
+    );
+  }
+
+  #[test]
+  fn guitars_ring_and_stay_bright() {
+    // Acoustic and clean electric guitars: a string, not a filtered synth
+    // tone — still ringing after a second and with real upper partials.
+    for prog in [24u8, 25, 27] {
+      let x = render(prog, 52, 100, 2.0, 1.5);
+      let early = rms(&x[..(0.2 * SR) as usize]);
+      let late = rms(&x[(1.0 * SR) as usize..(1.2 * SR) as usize]);
+      assert!(late > early * 0.05, "program {prog} died: {early} → {late}");
+      let f = mean_freq(&x[..(0.3 * SR) as usize]);
+      assert!(f > 500.0, "program {prog} is muffled: {f:.0} Hz");
     }
   }
 }

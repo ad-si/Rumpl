@@ -3,6 +3,7 @@ use crate::synth::drums::DrumPatch;
 use crate::synth::env::Env;
 use crate::synth::env::EnvSpec;
 use crate::synth::filter::Svf;
+use crate::synth::modal::Modal;
 use crate::synth::osc::{FmOp, Osc, Wave};
 use crate::synth::patches::{LfoTarget, Patch};
 use crate::synth::piano::Piano;
@@ -17,6 +18,8 @@ struct OscState {
   detune_cents: f32,
   mix: f32,
   octave: i32,
+  level: f32, // own decay (percussion partials); 1 for sustained oscillators
+  coef: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +170,7 @@ enum VoiceKind {
     fm: Option<FmOp>,
     filter: Option<FilterState>,
     lfo: Option<LfoState>,
+    drive: Option<Drive>,
   },
   Drum {
     tone: Option<Osc>,
@@ -183,8 +187,11 @@ enum VoiceKind {
   Plucked {
     strings: Vec<KsString>,
     energy: f32, // peak follower for idle detection while a note is held
+    filter: Option<Svf>, // static pickup / cabinet tone
+    drive: Option<Drive>,
   },
   Piano(Box<Piano>),
+  Modal(Box<Modal>),
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +235,12 @@ impl Voice {
           detune_cents: spec.detune_cents,
           mix: spec.mix,
           octave: spec.octave,
+          level: 1.0,
+          coef: if spec.decay > 0.0 {
+            10f32.powf(-3.0 / (spec.decay * sr))
+          } else {
+            1.0
+          },
         }
       })
       .collect();
@@ -237,16 +250,7 @@ impl Voice {
       FmOp::new(ratio, index, sr)
     });
 
-    let filter = patch.filter.map(|fs| {
-      let kt = key_track_factor(note, fs.key_track);
-      let cutoff = (fs.cutoff * kt).clamp(40.0, sr * 0.45);
-      FilterState {
-        svf: Svf::new(fs.mode, sr, cutoff, fs.res),
-        base_cutoff: cutoff,
-        res: fs.res,
-        env_amount: fs.env_amount,
-      }
-    });
+    let filter = filter_state(patch, note, sr);
 
     let lfo = patch.lfo.map(|spec| {
       let mut o = Osc::new(Wave::Sine, sr);
@@ -269,6 +273,7 @@ impl Voice {
         fm,
         filter,
         lfo,
+        drive: Drive::new(patch.drive),
       },
       env,
       sr,
@@ -317,6 +322,8 @@ impl Voice {
       kind: VoiceKind::Plucked {
         strings,
         energy: 1.0,
+        filter: filter_state(patch, note, sr).map(|f| f.svf),
+        drive: Drive::new(patch.drive),
       },
       env,
       sr,
@@ -350,6 +357,40 @@ impl Voice {
         note,
         velocity,
         bend_semitones,
+        sr,
+      ))),
+      env,
+      sr,
+      channel,
+      note,
+      velocity,
+      started_at,
+      released: false,
+      held_by_sustain: false,
+      patch_gain: patch.gain,
+      mod_phase: 0.0,
+    }
+  }
+
+  pub fn new_modal(
+    sr: f32,
+    channel: u8,
+    note: u8,
+    velocity: f32,
+    patch: &Patch,
+    bend_semitones: f32,
+    started_at: u64,
+  ) -> Self {
+    let spec = patch.modal.expect("new_modal requires a ModalSpec");
+    // Like the piano, the model owns its amplitude contour.
+    let env = Env::new(patch.env, sr);
+    Self {
+      kind: VoiceKind::Modal(Box::new(Modal::new(
+        &spec,
+        note,
+        velocity,
+        bend_semitones,
+        started_at as f64 / sr as f64,
         sr,
       ))),
       env,
@@ -428,8 +469,10 @@ impl Voice {
   fn release(&mut self) {
     self.env.note_off();
     self.released = true;
-    if let VoiceKind::Piano(p) = &mut self.kind {
-      p.damp();
+    match &mut self.kind {
+      VoiceKind::Piano(p) => p.damp(),
+      VoiceKind::Modal(m) => m.damp(),
+      _ => {}
     }
   }
 
@@ -441,8 +484,10 @@ impl Voice {
   }
 
   pub fn is_idle(&self) -> bool {
-    if let VoiceKind::Piano(p) = &self.kind {
-      return p.is_silent();
+    match &self.kind {
+      VoiceKind::Piano(p) => return p.is_silent(),
+      VoiceKind::Modal(m) => return m.is_silent(),
+      _ => {}
     }
     if let VoiceKind::Plucked { energy, .. } = &self.kind {
       // A held string is retired once it rings out; a released one once the
@@ -472,6 +517,7 @@ impl Voice {
         fm,
         filter,
         lfo,
+        drive,
       } => {
         let base_freq = midi_to_hz(self.note as f32 + channel.bend_semitones());
         let mod_wheel = channel.mod_wheel;
@@ -515,12 +561,16 @@ impl Voice {
                 * (2.0_f32).powi(o.octave)
                 * pitch_factor;
               o.osc.set_freq(f);
-              sample += o.osc.tick() * o.mix;
+              sample += o.osc.tick() * o.mix * o.level;
+              o.level *= o.coef;
               total_mix += o.mix;
             }
             if total_mix > 1e-6 {
               sample /= total_mix.max(1.0);
             }
+          }
+          if let Some(d) = drive {
+            sample = d.tick(sample);
           }
 
           let env = self.env.tick();
@@ -575,7 +625,12 @@ impl Voice {
           out[i * 2 + 1] += v * gr;
         }
       }
-      VoiceKind::Plucked { strings, energy } => {
+      VoiceKind::Plucked {
+        strings,
+        energy,
+        filter,
+        drive,
+      } => {
         let total_mix: f32 = strings.iter().map(|s| s.mix).sum();
         let inv = if total_mix > 1e-6 {
           1.0 / total_mix
@@ -591,6 +646,12 @@ impl Voice {
           }
           sample *= inv;
           *energy = (*energy * 0.9995).max(sample.abs());
+          if let Some(d) = drive {
+            sample = d.tick(sample);
+          }
+          if let Some(f) = filter.as_mut() {
+            sample = f.tick(sample);
+          }
           let amp = self.env.tick() * total_gain;
           let v = sample * amp;
           out[i * 2] += v * gl;
@@ -608,7 +669,51 @@ impl Voice {
           out[i * 2 + 1] += v * gr;
         }
       }
+      VoiceKind::Modal(m) => {
+        // Live pitch bend is not tracked (modes are fixed at note-on).
+        m.update_level();
+        for i in 0..frames {
+          let v = m.tick() * total_gain;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
     }
+  }
+}
+
+fn filter_state(patch: &Patch, note: u8, sr: f32) -> Option<FilterState> {
+  patch.filter.map(|fs| {
+    let kt = key_track_factor(note, fs.key_track);
+    let cutoff = (fs.cutoff * kt).clamp(40.0, sr * 0.45);
+    FilterState {
+      svf: Svf::new(fs.mode, sr, cutoff, fs.res),
+      base_cutoff: cutoff,
+      res: fs.res,
+      env_amount: fs.env_amount,
+    }
+  })
+}
+
+/// Normalized tanh soft clipper: unity peak for a full-scale input, more
+/// compression (and sustain) the higher `drive` is.
+#[derive(Clone, Copy, Debug)]
+struct Drive {
+  k: f32,
+  norm: f32,
+}
+
+impl Drive {
+  fn new(drive: f32) -> Option<Self> {
+    (drive > 0.0).then(|| Self {
+      k: drive,
+      norm: 1.0 / drive.tanh(),
+    })
+  }
+
+  #[inline]
+  fn tick(self, x: f32) -> f32 {
+    (self.k * x).tanh() * self.norm
   }
 }
 

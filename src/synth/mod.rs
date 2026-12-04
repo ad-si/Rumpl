@@ -2,6 +2,7 @@ pub mod channel;
 pub mod drums;
 pub mod env;
 pub mod filter;
+pub mod modal;
 pub mod osc;
 pub mod patches;
 pub mod piano;
@@ -64,6 +65,16 @@ impl Synth {
       let p = patches::gm_patch(ch.program);
       if p.piano.is_some() {
         Voice::new_piano(
+          self.sr,
+          channel,
+          note,
+          vel,
+          &p,
+          ch.bend_semitones(),
+          self.sample_clock,
+        )
+      } else if p.modal.is_some() {
+        Voice::new_modal(
           self.sr,
           channel,
           note,
