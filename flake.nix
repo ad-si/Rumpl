@@ -23,11 +23,15 @@
             clippy
             coreutils
             ffmpeg
+            fluidsynth
             gnumake
             rust-analyzer
             rustc
             rustfmt
           ];
+          # Reference GM SoundFont, used only by `make examples-fluidsynth`
+          # to render comparison files. rumpl itself never loads it.
+          SOUNDFONT = "${pkgs.soundfont-fluid}/share/soundfonts/FluidR3_GM2-2.sf2";
         };
         formatter = pkgs.nixfmt-tree; # Format this file with `nix fmt`
       }

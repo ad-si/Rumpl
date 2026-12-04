@@ -8,6 +8,8 @@
 /examples/instruments/*
 !/examples/instruments/*.mid
 !/examples/instruments/*.opus
+# FluidSynth comparison renders (`make examples-fluidsynth`) stay local.
+/examples/instruments/*.fluidsynth.opus
 !/examples/instruments/readme.md
 /target
 Cargo.lock.bak

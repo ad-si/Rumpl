@@ -42,6 +42,30 @@ examples: build
 	done
 
 
+# Render every instrument demo with FluidSynth for side-by-side comparison:
+# `<demo>.fluidsynth.opus` next to rumpl's `<demo>.opus`. The GM SoundFont
+# comes from the Nix dev shell ($SOUNDFONT); override it with
+# `make examples-fluidsynth SOUNDFONT=/path/to/gm.sf2`. FluidSynth's default
+# gain (0.2) is ~11 dB quieter than rumpl's renders; 0.7 roughly level-matches
+# them so A/B comparisons aren't biased by loudness.
+FLUIDSYNTH_GAIN ?= 0.7
+.PHONY: examples-fluidsynth
+examples-fluidsynth:
+	@[ -f "$(SOUNDFONT)" ] \
+		|| { echo "SOUNDFONT not set or missing; enter the Nix dev shell"; exit 1; }
+	@for mid in examples/instruments/*.mid; do \
+		[ -e "$$mid" ] || continue; \
+		out="$${mid%.*}.fluidsynth.opus"; wav="$${mid%.*}.fluidsynth.wav"; \
+		if ! fluidsynth -ni -q -r 44100 -g $(FLUIDSYNTH_GAIN) -F "$$wav" "$(SOUNDFONT)" "$$mid" \
+				>/dev/null 2>&1; then \
+			echo "skip (fluidsynth failed): $$mid"; continue; \
+		fi; \
+		ffmpeg -y -loglevel error -i "$$wav" -ac 1 -c:a libopus -b:a 64k "$$out" </dev/null; \
+		rm -f "$$wav"; \
+		echo "rendered $$mid → $$out"; \
+	done
+
+
 .PHONY: install
 install:
 	cargo install --path .

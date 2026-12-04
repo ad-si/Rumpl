@@ -24,6 +24,19 @@ to a temporary WAV, encodes it to mono Opus with `ffmpeg`, and removes the WAV):
 make examples
 ```
 
+For comparison, each demo also has a FluidSynth render
+(`<program>-<slug>.fluidsynth.opus`) using the FluidR3_GM SoundFont, the
+sample-based GM sound rumpl deliberately avoids. Gain is set so both renders
+are at roughly the same loudness. The SoundFont is only used for these
+reference files; rumpl never loads it. These renders are not tracked in git.
+Generate them locally inside the Nix dev shell, which provides `fluidsynth` and
+sets `$SOUNDFONT`:
+
+```sh
+make examples-fluidsynth
+make examples-fluidsynth SOUNDFONT=/path/to/other-gm.sf2   # different SoundFont
+```
+
 Write or render a single instrument directly:
 
 ```sh
