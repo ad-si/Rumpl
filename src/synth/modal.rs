@@ -35,6 +35,10 @@ pub struct Modal {
   im: Vec<f32>,
   cr: Vec<f32>,
   ci: Vec<f32>,
+  /// Unbent angular step of each rotor (radians per sample).
+  w: Vec<f32>,
+  /// Pitch factor the rotors are tuned to, relative to note-on.
+  bend: f32,
   sr: f32,
   damper_t60: f32,
   damped: bool,
@@ -82,6 +86,7 @@ impl Modal {
     let mut im = Vec::new();
     let mut cr = Vec::new();
     let mut ci = Vec::new();
+    let mut ws = Vec::new();
     let mut norm = 0.0f32;
     let spreads: &[(f32, f32)] = if spec.spread_cents > 0.0 {
       &[(-0.5, 0.5), (0.5, 0.5)]
@@ -111,6 +116,7 @@ impl Modal {
         im.push(a * ph.sin());
         cr.push(r * w.cos());
         ci.push(r * w.sin());
+        ws.push(w);
       }
     }
     let norm = norm.max(1e-6);
@@ -129,6 +135,8 @@ impl Modal {
       im,
       cr,
       ci,
+      w: ws,
+      bend: 1.0,
       sr,
       damper_t60: spec.damper,
       damped: false,
@@ -164,6 +172,23 @@ impl Modal {
         *c *= k;
         *s *= k;
       }
+    }
+  }
+
+  /// Retune every mode to `ratio` × its note-on frequency (live pitch bend).
+  /// Rotating each coefficient by the change in its angular step keeps its
+  /// magnitude, so decay and damper state are untouched. Call once per block.
+  pub fn set_bend(&mut self, ratio: f32) {
+    let delta = ratio - self.bend;
+    if delta.abs() < 1e-6 {
+      return;
+    }
+    self.bend = ratio;
+    for i in 0..self.w.len() {
+      let (s, c) = (self.w[i] * delta).sin_cos();
+      let (cr, ci) = (self.cr[i], self.ci[i]);
+      self.cr[i] = cr * c - ci * s;
+      self.ci[i] = cr * s + ci * c;
     }
   }
 
@@ -253,6 +278,37 @@ mod tests {
     }
     let ss: f32 = (0..n).map(|_| m.tick().powi(2)).sum();
     (ss / n as f32).sqrt()
+  }
+
+  /// Fundamental from interpolated positive-going zero crossings.
+  fn zc_freq(x: &[f32], sr: f32) -> f32 {
+    let mut times = Vec::new();
+    for i in 1..x.len() {
+      if x[i - 1] < 0.0 && x[i] >= 0.0 {
+        times.push((i - 1) as f32 + x[i - 1] / (x[i - 1] - x[i]));
+      }
+    }
+    let n = times.len() - 1;
+    n as f32 * sr / (times[n] - times[0])
+  }
+
+  #[test]
+  fn follows_live_pitch_bend() {
+    let sr = 44_100.0;
+    let mut m = Modal::new(&SPEC, 69, 0.4, 0.0, 0.0, sr);
+    let a: Vec<f32> = (0..8_192).map(|_| m.tick()).collect();
+    m.set_bend(2f32.powf(2.0 / 12.0));
+    let b: Vec<f32> = (0..8_192).map(|_| m.tick()).collect();
+    let (fa, fb) = (zc_freq(&a[1_000..], sr), zc_freq(&b, sr));
+    assert!((fa - 440.0).abs() < 0.5, "unbent {fa} Hz");
+    let cents = 1200.0 * (fb / fa).log2();
+    assert!((cents - 200.0).abs() < 1.0, "bent {fa} → {fb} Hz");
+    // The decay rate is unchanged by the bend.
+    let (ea, eb) = (
+      a[4_000..].iter().fold(0f32, |m, x| m.max(x.abs())),
+      b[..4_000].iter().fold(0f32, |m, x| m.max(x.abs())),
+    );
+    assert!(eb < ea * 1.01, "bend raised the level {ea} → {eb}");
   }
 
   #[test]

@@ -126,6 +126,9 @@ pub struct Piano {
   rng: u32,
   /// Sum of rotor magnitudes at the last cull, for idle detection.
   level: f32,
+  /// Pitch factor the string rotors are currently tuned to, relative to the
+  /// tuning at note-on.
+  bend: f32,
 }
 
 impl Piano {
@@ -327,6 +330,32 @@ impl Piano {
       thump_coef: db_per_sample(60.0 / thump_t, sr),
       rng: 0x2545_F491 ^ (key as u32).wrapping_mul(0x9E37_79B9),
       level: 1.0,
+      bend: 1.0,
+    }
+  }
+
+  /// Retune the strings to `ratio` × their note-on pitch (live pitch bend).
+  /// Each string rotor is turned by the change in its angular step, which
+  /// keeps its magnitude (decay and damper state) untouched. The soundboard
+  /// knock is a property of the instrument and is not bent. Call once per
+  /// render block.
+  pub fn set_bend(&mut self, ratio: f32) {
+    let delta = ratio - self.bend;
+    if delta.abs() < 1e-6 {
+      return;
+    }
+    self.bend = ratio;
+    let k = std::f32::consts::TAU / self.sr * delta;
+    for blk in &mut self.blocks {
+      for j in 0..LANES {
+        if blk.freq[j] <= 0.0 {
+          continue;
+        }
+        let (s, c) = (k * blk.freq[j]).sin_cos();
+        let (cr, ci) = (blk.cr[j], blk.ci[j]);
+        blk.cr[j] = cr * c - ci * s;
+        blk.ci[j] = cr * s + ci * c;
+      }
     }
   }
 
@@ -619,6 +648,23 @@ mod tests {
     let at = tone_level(seg, 440.0);
     let off = tone_level(seg, 440.0 * cents(60.0));
     assert!(at > 5.0 * off, "440 Hz {at} vs +60c {off}");
+  }
+
+  #[test]
+  fn follows_live_pitch_bend() {
+    let mut p = Piano::new(&grand(), 69, 0.5, 0.0, SR);
+    render(&mut p, 2_000);
+    p.set_bend(cents(200.0));
+    let x = render(&mut p, 16_384);
+    let bent = tone_level(&x, 440.0 * cents(200.0));
+    let unbent = tone_level(&x, 440.0);
+    assert!(bent > 5.0 * unbent, "+200c {bent} vs unbent {unbent}");
+    // Bending back restores the pitch.
+    p.set_bend(1.0);
+    let y = render(&mut p, 16_384);
+    let at = tone_level(&y, 440.0);
+    let off = tone_level(&y, 440.0 * cents(200.0));
+    assert!(at > 5.0 * off, "440 Hz {at} vs +200c {off}");
   }
 
   #[test]

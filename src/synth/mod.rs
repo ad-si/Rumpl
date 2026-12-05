@@ -1,18 +1,24 @@
 pub mod bowed;
 pub mod channel;
+pub mod choir;
+pub mod cymbal;
 pub mod drums;
 pub mod env;
 pub mod filter;
+pub mod fx;
+pub mod leslie;
 pub mod modal;
 pub mod osc;
 pub mod patches;
 pub mod piano;
+pub mod reed;
 pub mod reverb;
 pub mod voice;
 pub mod waveguide;
 pub mod wind;
 
 use channel::Channel;
+use leslie::Leslie;
 use reverb::Reverb;
 use voice::Voice;
 
@@ -28,6 +34,8 @@ pub struct Synth {
   /// Per-channel dry mix and reverb send bus (interleaved stereo scratch).
   channel_buf: Vec<f32>,
   send_buf: Vec<f32>,
+  /// Rotating-speaker cabinet per channel, created when an organ first plays.
+  leslies: [Option<Leslie>; 16],
 }
 
 impl Synth {
@@ -42,6 +50,7 @@ impl Synth {
       reverb: Reverb::new(sr),
       channel_buf: Vec::new(),
       send_buf: Vec::new(),
+      leslies: std::array::from_fn(|_| None),
     }
   }
 
@@ -55,6 +64,16 @@ impl Synth {
     let vel = velocity_curve(velocity);
     let voice = if ch.is_drums {
       let dp = drums::drum_patch(note);
+      if dp.cymbal.is_some() {
+        let clock = self.sample_clock;
+        if self
+          .voices
+          .iter_mut()
+          .any(|v| v.restrike(channel, note, vel, clock))
+        {
+          return;
+        }
+      }
       // Choke other voices in the same group on this channel.
       if dp.group != 0 {
         for v in self.voices.iter_mut() {
@@ -76,7 +95,12 @@ impl Synth {
           ch.bend_semitones(),
           self.sample_clock,
         )
-      } else if p.bowed.is_some() || p.wind.is_some() {
+      } else if p.bowed.is_some()
+        || p.wind.is_some()
+        || p.choir.is_some()
+        || p.reed.is_some()
+        || p.fx.is_some()
+      {
         Voice::new_waveguide(self.sr, channel, note, vel, &p, self.sample_clock)
       } else if p.modal.is_some() {
         Voice::new_modal(
@@ -215,6 +239,13 @@ impl Synth {
       buf.fill(0.0);
       for v in self.voices.iter_mut().filter(|v| v.channel as usize == c) {
         v.render_add(buf, ch);
+      }
+      if let Some(spec) = patches::gm_patch(ch.program).leslie {
+        let (gl, gr) = voice::equal_power_pan(ch.pan);
+        let fast = spec.fast || ch.mod_wheel >= 0.5;
+        self.leslies[c]
+          .get_or_insert_with(|| Leslie::new(spec, self.sr))
+          .process(buf, fast, gl, gr);
       }
       let send = ch.reverb;
       for ((o, s), x) in out.iter_mut().zip(&mut self.send_buf).zip(buf.iter())

@@ -1,13 +1,17 @@
 use crate::synth::bowed::Bowed;
 use crate::synth::channel::Channel;
+use crate::synth::choir::Choir;
+use crate::synth::cymbal::Cymbal;
 use crate::synth::drums::DrumPatch;
 use crate::synth::env::Env;
 use crate::synth::env::EnvSpec;
 use crate::synth::filter::Svf;
+use crate::synth::fx::Fx;
 use crate::synth::modal::Modal;
 use crate::synth::osc::{FmOp, Osc, Wave};
 use crate::synth::patches::{LfoTarget, Patch};
 use crate::synth::piano::Piano;
+use crate::synth::reed::FreeReed;
 use crate::synth::wind::Wind;
 
 pub fn midi_to_hz(note: f32) -> f32 {
@@ -322,8 +326,14 @@ enum VoiceKind {
     filter: Option<Svf>, // static pickup / cabinet tone
     drive: Option<Drive>,
   },
-  Piano(Box<Piano>),
-  Modal(Box<Modal>),
+  Piano {
+    model: Box<Piano>,
+    bend0: f32, // pitch bend (semitones) at note-on
+  },
+  Modal {
+    model: Box<Modal>,
+    bend0: f32,
+  },
   Bowed {
     model: Box<Bowed>,
     filter: Option<Svf>,
@@ -331,6 +341,19 @@ enum VoiceKind {
   Wind {
     model: Box<Wind>,
     filter: Option<Svf>,
+  },
+  Choir {
+    model: Box<Choir>,
+    filter: Option<Svf>,
+  },
+  Reed {
+    model: Box<FreeReed>,
+    filter: Option<Svf>,
+  },
+  Fx(Box<Fx>),
+  Cymbal {
+    model: Box<Cymbal>,
+    group: u8,
   },
 }
 
@@ -390,7 +413,18 @@ impl Voice {
       FmOp::new(ratio, index, sr)
     });
 
-    let filter = filter_state(patch, note, sr);
+    let mut filter = filter_state(patch, note, sr);
+    if let (Some(fs), Some(spec)) = (filter.as_mut(), patch.filter)
+      && spec.vel_track != 0.0
+    {
+      // Harder notes open the filter (and its envelope sweep) further.
+      let u = velocity.clamp(0.0, 1.0).sqrt() / MF_VELOCITY;
+      let octaves = spec.vel_track * (u - 1.0) / (1.0 / MF_VELOCITY - 1.0);
+      fs.base_cutoff =
+        (fs.base_cutoff * 2f32.powf(octaves)).clamp(40.0, sr * 0.45);
+      fs.env_amount *= u;
+      fs.svf.set(fs.base_cutoff, fs.res);
+    }
 
     let lfo = patch.lfo.map(|spec| {
       let mut o = Osc::new(Wave::Sine, sr);
@@ -505,13 +539,10 @@ impl Voice {
     // envelope is unused; it only exists to satisfy the shared voice struct.
     let env = Env::new(patch.env, sr);
     Self {
-      kind: VoiceKind::Piano(Box::new(Piano::new(
-        &spec,
-        note,
-        velocity,
-        bend_semitones,
-        sr,
-      ))),
+      kind: VoiceKind::Piano {
+        model: Box::new(Piano::new(&spec, note, velocity, bend_semitones, sr)),
+        bend0: bend_semitones,
+      },
       env,
       sr,
       channel,
@@ -538,14 +569,17 @@ impl Voice {
     // Like the piano, the model owns its amplitude contour.
     let env = Env::new(patch.env, sr);
     Self {
-      kind: VoiceKind::Modal(Box::new(Modal::new(
-        &spec,
-        note,
-        velocity,
-        bend_semitones,
-        started_at as f64 / sr as f64,
-        sr,
-      ))),
+      kind: VoiceKind::Modal {
+        model: Box::new(Modal::new(
+          &spec,
+          note,
+          velocity,
+          bend_semitones,
+          started_at as f64 / sr as f64,
+          sr,
+        )),
+        bend0: bend_semitones,
+      },
       env,
       sr,
       channel,
@@ -559,8 +593,9 @@ impl Voice {
     }
   }
 
-  /// Bowed-string (`BowSpec`) or wind (`WindSpec`) waveguide voice. The
-  /// model owns its whole amplitude contour (bow speed / breath pressure).
+  /// Self-contained model voice: bowed string, wind, choir, free reed or
+  /// sound effect. The model owns its whole amplitude contour (bow speed,
+  /// breath, bellows), and the patch filter, if any, is a static tone filter.
   pub fn new_waveguide(
     sr: f32,
     channel: u8,
@@ -575,14 +610,26 @@ impl Voice {
         model: Box::new(Bowed::new(&spec, note, velocity, sr)),
         filter,
       }
-    } else {
-      let spec = patch
-        .wind
-        .expect("new_waveguide requires a bow or wind spec");
+    } else if let Some(spec) = patch.wind {
       VoiceKind::Wind {
         model: Box::new(Wind::new(&spec, note, velocity, sr)),
         filter,
       }
+    } else if let Some(spec) = patch.choir {
+      VoiceKind::Choir {
+        model: Box::new(Choir::new(&spec, note, velocity, sr)),
+        filter,
+      }
+    } else if let Some(spec) = patch.reed {
+      VoiceKind::Reed {
+        model: Box::new(FreeReed::new(&spec, note, velocity, sr)),
+        filter,
+      }
+    } else {
+      let kind = patch
+        .fx
+        .expect("new_waveguide requires a bow, wind, choir, reed or fx spec");
+      VoiceKind::Fx(Box::new(Fx::new(kind, note, velocity, sr)))
     };
     Self {
       kind,
@@ -607,6 +654,28 @@ impl Voice {
     patch: &DrumPatch,
     started_at: u64,
   ) -> Self {
+    if let Some(spec) = patch.cymbal {
+      return Self {
+        kind: VoiceKind::Cymbal {
+          model: {
+            let mut c = Box::new(Cymbal::new(spec, sr));
+            c.strike(velocity, started_at);
+            c
+          },
+          group: patch.group,
+        },
+        env: Env::new(patch.env, sr),
+        sr,
+        channel,
+        note,
+        velocity,
+        started_at,
+        released: true,
+        held_by_sustain: false,
+        patch_gain: patch.gain,
+        mod_phase: 0.0,
+      };
+    }
     let tone_osc = patch.tone.map(|t| {
       let mut o = Osc::new(t.wave, sr);
       o.set_freq(t.freq * patch.sweep.from);
@@ -663,10 +732,13 @@ impl Voice {
     self.env.note_off();
     self.released = true;
     match &mut self.kind {
-      VoiceKind::Piano(p) => p.damp(),
-      VoiceKind::Modal(m) => m.damp(),
+      VoiceKind::Piano { model, .. } => model.damp(),
+      VoiceKind::Modal { model, .. } => model.damp(),
       VoiceKind::Bowed { model, .. } => model.release(),
       VoiceKind::Wind { model, .. } => model.release(),
+      VoiceKind::Choir { model, .. } => model.release(),
+      VoiceKind::Reed { model, .. } => model.release(),
+      VoiceKind::Fx(model) => model.release(),
       _ => {}
     }
   }
@@ -680,10 +752,14 @@ impl Voice {
 
   pub fn is_idle(&self) -> bool {
     match &self.kind {
-      VoiceKind::Piano(p) => return p.is_silent(),
-      VoiceKind::Modal(m) => return m.is_silent(),
+      VoiceKind::Piano { model, .. } => return model.is_silent(),
+      VoiceKind::Modal { model, .. } => return model.is_silent(),
       VoiceKind::Bowed { model, .. } => return model.is_silent(),
       VoiceKind::Wind { model, .. } => return model.is_silent(),
+      VoiceKind::Choir { model, .. } => return model.is_silent(),
+      VoiceKind::Reed { model, .. } => return model.is_silent(),
+      VoiceKind::Fx(model) => return model.is_silent(),
+      VoiceKind::Cymbal { model, .. } => return model.is_silent(),
       _ => {}
     }
     if let VoiceKind::Plucked { energy, .. } = &self.kind {
@@ -694,11 +770,30 @@ impl Voice {
     self.env.is_idle()
   }
 
+  /// Strike this voice again if it is a cymbal playing `note` on `channel`
+  /// (a cymbal is one object; a new hit adds to its ringing modes).
+  pub fn restrike(
+    &mut self,
+    channel: u8,
+    note: u8,
+    velocity: f32,
+    clock: u64,
+  ) -> bool {
+    if self.channel != channel || self.note != note {
+      return false;
+    }
+    let VoiceKind::Cymbal { model, .. } = &mut self.kind else {
+      return false;
+    };
+    model.strike(velocity, clock);
+    self.started_at = clock;
+    true
+  }
+
   pub fn drum_group(&self) -> u8 {
-    if let VoiceKind::Drum { group, .. } = &self.kind {
-      *group
-    } else {
-      0
+    match &self.kind {
+      VoiceKind::Drum { group, .. } | VoiceKind::Cymbal { group, .. } => *group,
+      _ => 0,
     }
   }
 
@@ -860,10 +955,10 @@ impl Voice {
           out[i * 2 + 1] += v * gr;
         }
       }
-      VoiceKind::Piano(p) => {
+      VoiceKind::Piano { model: p, bend0 } => {
         // Spread the keyboard across the stereo field around the channel pan.
         let (gl, gr) = equal_power_pan(channel.pan + 0.35 * p.key_pan());
-        // Live pitch bend is not tracked (partials are fixed at note-on).
+        p.set_bend(2f32.powf((channel.bend_semitones() - *bend0) / 12.0));
         p.cull();
         for i in 0..frames {
           let v = p.tick() * total_gain;
@@ -871,8 +966,8 @@ impl Voice {
           out[i * 2 + 1] += v * gr;
         }
       }
-      VoiceKind::Modal(m) => {
-        // Live pitch bend is not tracked (modes are fixed at note-on).
+      VoiceKind::Modal { model: m, bend0 } => {
+        m.set_bend(2f32.powf((channel.bend_semitones() - *bend0) / 12.0));
         m.update_level();
         for i in 0..frames {
           let v = m.tick() * total_gain;
@@ -906,9 +1001,56 @@ impl Voice {
           out[i * 2 + 1] += v * gr;
         }
       }
+      VoiceKind::Choir { model, filter } => {
+        let bend = 2f32.powf(channel.bend_semitones() / 12.0);
+        let wheel = channel.mod_wheel * MOD_WHEEL_VIBRATO;
+        for i in 0..frames {
+          let mut v = model.tick(bend, wheel);
+          if let Some(f) = filter.as_mut() {
+            v = f.tick(v);
+          }
+          let v = v * total_gain;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
+      VoiceKind::Reed { model, filter } => {
+        let bend = 2f32.powf(channel.bend_semitones() / 12.0);
+        let wheel = channel.mod_wheel * MOD_WHEEL_VIBRATO;
+        for i in 0..frames {
+          let mut v = model.tick(bend, wheel);
+          if let Some(f) = filter.as_mut() {
+            v = f.tick(v);
+          }
+          let v = v * total_gain;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
+      VoiceKind::Fx(model) => {
+        for i in 0..frames {
+          let v = model.tick() * total_gain;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
+      VoiceKind::Cymbal { model, .. } => {
+        // Velocity is part of each strike's excitation (a cymbal can be
+        // struck again while it rings).
+        let gain = self.patch_gain * chan_gain;
+        model.cull();
+        for i in 0..frames {
+          let v = model.tick() * gain;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
     }
   }
 }
+
+/// MIDI velocity 80 of 127 (mezzo-forte), as a linear 0..1 value.
+const MF_VELOCITY: f32 = 80.0 / 127.0;
 
 /// Extra vibrato depth (fractional pitch) at full mod wheel for the
 /// waveguide voices — about 30 cents.
@@ -961,7 +1103,7 @@ fn key_track_factor(note: u8, amount: f32) -> f32 {
   (2.0_f32).powf(octaves_from_c4 * amount)
 }
 
-fn equal_power_pan(pan: f32) -> (f32, f32) {
+pub fn equal_power_pan(pan: f32) -> (f32, f32) {
   let p = pan.clamp(-1.0, 1.0);
   let theta = (p + 1.0) * 0.25 * std::f32::consts::PI;
   (theta.cos(), theta.sin())

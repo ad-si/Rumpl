@@ -2,6 +2,12 @@ use crate::synth::env::EnvSpec;
 use crate::synth::filter::FilterMode;
 use crate::synth::osc::Wave;
 
+pub use crate::synth::choir::ChoirSpec;
+use crate::synth::choir::{Vowel, vf};
+pub use crate::synth::fx::FxKind;
+pub use crate::synth::leslie::LeslieSpec;
+pub use crate::synth::reed::FreeReedSpec;
+
 #[derive(Clone, Copy, Debug)]
 pub struct OscSpec {
   pub wave: Wave,
@@ -64,6 +70,9 @@ pub struct FilterSpec {
   pub res: f32,
   pub key_track: f32,  // 0..1
   pub env_amount: f32, // semitones-equivalent multiplier (0..1)
+  /// Velocity tracking: octaves the cutoff rises from a mezzo-forte note
+  /// to a fortissimo one (and falls towards pianissimo). Tonal voices only.
+  pub vel_track: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +283,11 @@ pub struct Patch {
   pub modal: Option<ModalSpec>,
   pub bowed: Option<BowSpec>,
   pub wind: Option<WindSpec>,
+  pub choir: Option<ChoirSpec>,
+  pub reed: Option<FreeReedSpec>,
+  pub fx: Option<FxKind>,
+  /// Rotating-speaker cabinet on the channel (organs).
+  pub leslie: Option<LeslieSpec>,
   /// Soft-clipping drive (tanh) before the filter, for tonal and plucked
   /// voices; 0 = clean.
   pub drive: f32,
@@ -289,7 +303,34 @@ impl Patch {
   const fn with_drive(self, drive: f32) -> Self {
     Self { drive, ..self }
   }
+
+  const fn with_leslie(self, leslie: LeslieSpec) -> Self {
+    Self {
+      leslie: Some(leslie),
+      ..self
+    }
+  }
 }
+
+/// Field defaults shared by every constructor below.
+const BASE: Patch = Patch {
+  oscs: SINE,
+  env: EnvSpec::adsr(0.001, 1.0, 0.0, 0.2),
+  filter: None,
+  lfo: None,
+  fm: None,
+  gain: 1.0,
+  pluck: None,
+  piano: None,
+  modal: None,
+  bowed: None,
+  wind: None,
+  choir: None,
+  reed: None,
+  fx: None,
+  leslie: None,
+  drive: 0.0,
+};
 
 const fn p(
   oscs: &'static [OscSpec],
@@ -306,12 +347,7 @@ const fn p(
     lfo,
     fm,
     gain,
-    pluck: None,
-    piano: None,
-    modal: None,
-    bowed: None,
-    wind: None,
-    drive: 0.0,
+    ..BASE
   }
 }
 
@@ -326,16 +362,9 @@ const fn plucked(
   Patch {
     oscs,
     env: EnvSpec::adsr(0.001, 0.5, 0.0, 0.1),
-    filter: None,
-    lfo: None,
-    fm: None,
     gain,
     pluck: Some(pluck),
-    piano: None,
-    modal: None,
-    bowed: None,
-    wind: None,
-    drive: 0.0,
+    ..BASE
   }
 }
 
@@ -345,16 +374,9 @@ const fn piano(gain: f32, spec: PianoSpec) -> Patch {
   Patch {
     oscs: PIANO_OSC,
     env: EnvSpec::adsr(0.001, 1.0, 0.0, 0.2),
-    filter: None,
-    lfo: None,
-    fm: None,
     gain,
-    pluck: None,
     piano: Some(spec),
-    modal: None,
-    bowed: None,
-    wind: None,
-    drive: 0.0,
+    ..BASE
   }
 }
 
@@ -362,18 +384,9 @@ const fn piano(gain: f32, spec: PianoSpec) -> Patch {
 /// `oscs`/`env` are an inert fallback.
 const fn modal(gain: f32, spec: ModalSpec) -> Patch {
   Patch {
-    oscs: SINE,
-    env: EnvSpec::adsr(0.001, 1.0, 0.0, 0.2),
-    filter: None,
-    lfo: None,
-    fm: None,
     gain,
-    pluck: None,
-    piano: None,
     modal: Some(spec),
-    bowed: None,
-    wind: None,
-    drive: 0.0,
+    ..BASE
   }
 }
 
@@ -382,16 +395,9 @@ const fn bowed(gain: f32, spec: BowSpec) -> Patch {
   Patch {
     oscs: SAW,
     env: EnvSpec::adsr(0.05, 0.1, 1.0, 0.2),
-    filter: None,
-    lfo: None,
-    fm: None,
     gain,
-    pluck: None,
-    piano: None,
-    modal: None,
     bowed: Some(spec),
-    wind: None,
-    drive: 0.0,
+    ..BASE
   }
 }
 
@@ -400,16 +406,42 @@ const fn wind(gain: f32, spec: WindSpec) -> Patch {
   Patch {
     oscs: SAW,
     env: EnvSpec::adsr(0.05, 0.1, 1.0, 0.2),
-    filter: None,
-    lfo: None,
-    fm: None,
     gain,
-    pluck: None,
-    piano: None,
-    modal: None,
-    bowed: None,
     wind: Some(spec),
-    drive: 0.0,
+    ..BASE
+  }
+}
+
+/// Build a choir / vocal patch (`oscs`/`env` are an inert fallback).
+const fn choir(gain: f32, spec: ChoirSpec) -> Patch {
+  Patch {
+    oscs: SAW,
+    env: EnvSpec::adsr(0.1, 0.1, 1.0, 0.3),
+    gain,
+    choir: Some(spec),
+    ..BASE
+  }
+}
+
+/// Build a free-reed patch (`oscs`/`env` are an inert fallback).
+const fn reed(gain: f32, spec: FreeReedSpec) -> Patch {
+  Patch {
+    oscs: SAW,
+    env: EnvSpec::adsr(0.03, 0.1, 1.0, 0.1),
+    gain,
+    reed: Some(spec),
+    ..BASE
+  }
+}
+
+/// Build a sound-effect patch (`oscs`/`env` are an inert fallback).
+const fn fx(gain: f32, kind: FxKind) -> Patch {
+  Patch {
+    oscs: NOISE_OSC,
+    env: EnvSpec::adsr(0.001, 0.5, 0.0, 0.1),
+    gain,
+    fx: Some(kind),
+    ..BASE
   }
 }
 
@@ -425,6 +457,26 @@ const fn lp(
     res,
     key_track,
     env_amount,
+    vel_track: 0.0,
+  })
+}
+
+/// Velocity-sensitive low-pass: like `lp`, with the cutoff moving
+/// `vel_track` octaves between mf and ff.
+const fn lpv(
+  cutoff: f32,
+  res: f32,
+  key_track: f32,
+  env_amount: f32,
+  vel_track: f32,
+) -> Option<FilterSpec> {
+  Some(FilterSpec {
+    mode: FilterMode::Low,
+    cutoff,
+    res,
+    key_track,
+    env_amount,
+    vel_track,
   })
 }
 
@@ -531,22 +583,6 @@ const PLUCK_HARPSI: PluckSpec = PluckSpec {
   magnetic: false,
   buzz: 0.0,
 };
-
-const ACCORDION_OSC: &[OscSpec] = &[
-  OscSpec::new(Wave::Saw, -5.0, 0.5),
-  OscSpec::new(Wave::Saw, 5.0, 0.5),
-];
-
-const TANGO_OSC: &[OscSpec] = &[
-  OscSpec::new(Wave::Saw, -8.0, 0.5),
-  OscSpec::new(Wave::Saw, 8.0, 0.5),
-];
-
-const CHOIR_OSC: &[OscSpec] = &[
-  OscSpec::new(Wave::Saw, -5.0, 0.4),
-  OscSpec::new(Wave::Saw, 5.0, 0.4),
-  OscSpec::new(Wave::Sine, 0.0, 0.3),
-];
 
 const FIFTHS_OSC: &[OscSpec] = &[
   OscSpec::new(Wave::Saw, 0.0, 0.6),
@@ -1863,14 +1899,383 @@ const CHURCH_ORGAN_OSC: &[OscSpec] = &[
   OscSpec::perc(Wave::Noise, 0.0, 0.08, 0, 0.06),
 ];
 
-// Reed organ / harmonium: free reeds — a buzzy, odd-heavy tone, with a
-// second set of reeds tuned slightly sharp (voix céleste) beating against
-// the first. No vibrato (that is the accordion's).
-const REED_ORGAN_OSC: &[OscSpec] = &[
-  OscSpec::new(Wave::Square, 0.0, 0.6),
-  OscSpec::new(Wave::Saw, 4.0, 0.5),
-  OscSpec::at(Wave::Saw, -2.0, 0.2, 1),
+// ---- voices (see `synth::choir`) ----------------------------------------
+
+const fn rank(detune_cents: f32, octave: i32, mix: f32) -> StringSpec {
+  StringSpec {
+    detune_cents,
+    octave,
+    mix,
+  }
+}
+
+// Formants (Hz, bandwidth Hz, dB) of the classic voice-type tables, averaged
+// into a low (bass + tenor) and a high (alto + soprano) set per vowel.
+const AH_LOW: Vowel = [
+  vf(625.0, 70.0, 0.0),
+  vf(1060.0, 80.0, -6.5),
+  vf(2450.0, 115.0, -8.0),
+  vf(2675.0, 125.0, -8.5),
+  vf(3000.0, 135.0, -21.0),
 ];
+const AH_HIGH: Vowel = [
+  vf(800.0, 80.0, 0.0),
+  vf(1150.0, 90.0, -5.0),
+  vf(2850.0, 120.0, -26.0),
+  vf(3700.0, 130.0, -28.0),
+  vf(4950.0, 140.0, -55.0),
+];
+const OO_LOW: Vowel = [
+  vf(350.0, 40.0, 0.0),
+  vf(600.0, 70.0, -20.0),
+  vf(2550.0, 100.0, -24.0),
+  vf(2790.0, 120.0, -21.0),
+  vf(3125.0, 120.0, -31.0),
+];
+const OO_HIGH: Vowel = [
+  vf(340.0, 50.0, 0.0),
+  vf(650.0, 60.0, -16.0),
+  vf(2600.0, 170.0, -24.0),
+  vf(3200.0, 180.0, -27.0),
+  vf(4100.0, 200.0, -45.0),
+];
+const OH_LOW: Vowel = [
+  vf(400.0, 40.0, 0.0),
+  vf(775.0, 80.0, -10.5),
+  vf(2500.0, 100.0, -16.5),
+  vf(2700.0, 120.0, -16.0),
+  vf(2950.0, 120.0, -33.0),
+];
+const OH_HIGH: Vowel = [
+  vf(450.0, 70.0, 0.0),
+  vf(800.0, 80.0, -10.0),
+  vf(2830.0, 100.0, -19.0),
+  vf(3650.0, 130.0, -25.0),
+  vf(4950.0, 135.0, -52.0),
+];
+
+// Six singers per note: enough incoherent voices to read as a section.
+const CHOIR_SECTION: &[StringSpec] = &[
+  rank(0.0, 0, 1.0),
+  rank(9.0, 0, 0.9),
+  rank(-8.0, 0, 0.9),
+  rank(4.0, 0, 0.8),
+  rank(-13.0, 0, 0.8),
+  rank(15.0, 0, 0.7),
+];
+
+const SMALL_SECTION: &[StringSpec] = &[
+  rank(0.0, 0, 1.0),
+  rank(7.0, 0, 0.9),
+  rank(-6.0, 0, 0.9),
+  rank(12.0, 0, 0.7),
+];
+
+const CHOIR_AAHS: ChoirSpec = ChoirSpec {
+  singers: CHOIR_SECTION,
+  low: AH_LOW,
+  high: AH_HIGH,
+  split: 60.0,
+  brightness: 2_500.0,
+  breath: 0.15,
+  drift_cents: 6.0,
+  stagger: 0.06,
+  attack: 0.18,
+  release: 0.4,
+  vibrato_hz: 5.2,
+  vibrato_cents: 18.0,
+  vibrato_delay: 0.25,
+};
+
+// "Ooh": rounder, softer, less vibrato.
+const VOICE_OOHS: ChoirSpec = ChoirSpec {
+  singers: SMALL_SECTION,
+  low: OO_LOW,
+  high: OO_HIGH,
+  brightness: 1_500.0,
+  breath: 0.2,
+  drift_cents: 5.0,
+  stagger: 0.04,
+  attack: 0.12,
+  release: 0.35,
+  vibrato_hz: 5.0,
+  vibrato_cents: 10.0,
+  vibrato_delay: 0.3,
+  ..CHOIR_AAHS
+};
+
+// Synth voice: an "oh" from two perfectly steady voices — the formants of a
+// singer without a singer's wander.
+const SYNTH_VOICE: ChoirSpec = ChoirSpec {
+  singers: &[rank(-7.0, 0, 1.0), rank(7.0, 0, 1.0)],
+  low: OH_LOW,
+  high: OH_HIGH,
+  brightness: 4_000.0,
+  breath: 0.0,
+  drift_cents: 0.0,
+  stagger: 0.0,
+  attack: 0.08,
+  release: 0.3,
+  vibrato_hz: 5.5,
+  vibrato_cents: 8.0,
+  vibrato_delay: 0.4,
+  ..CHOIR_AAHS
+};
+
+// Lead 6 (voice): one bright, forward "ah".
+const VOICE_LEAD: ChoirSpec = ChoirSpec {
+  singers: &[rank(0.0, 0, 1.0)],
+  brightness: 5_000.0,
+  breath: 0.05,
+  drift_cents: 0.0,
+  stagger: 0.0,
+  attack: 0.02,
+  release: 0.15,
+  vibrato_hz: 5.5,
+  vibrato_cents: 12.0,
+  vibrato_delay: 0.2,
+  ..CHOIR_AAHS
+};
+
+// Pad 4 (choir): a section on "oh", swelling slowly.
+const CHOIR_PAD: ChoirSpec = ChoirSpec {
+  low: OH_LOW,
+  high: OH_HIGH,
+  brightness: 1_800.0,
+  breath: 0.1,
+  stagger: 0.2,
+  attack: 0.8,
+  release: 1.2,
+  vibrato_cents: 6.0,
+  vibrato_delay: 0.5,
+  ..CHOIR_AAHS
+};
+
+// Pad 7 (halo): "oo" voices with an octave above, bright and airy.
+const HALO_PAD: ChoirSpec = ChoirSpec {
+  singers: &[
+    rank(0.0, 0, 1.0),
+    rank(8.0, 0, 0.8),
+    rank(-6.0, 1, 0.5),
+    rank(5.0, 1, 0.4),
+  ],
+  low: OO_LOW,
+  high: OO_HIGH,
+  brightness: 3_500.0,
+  breath: 0.25,
+  stagger: 0.15,
+  attack: 0.6,
+  release: 1.5,
+  vibrato_cents: 4.0,
+  vibrato_delay: 0.6,
+  ..CHOIR_AAHS
+};
+
+// ---- free reeds (see `synth::reed`) --------------------------------------
+
+// Musette accordion: three 8' reeds, one in tune and two a little flat and
+// sharp, beating against each other — the "wet" French tuning.
+const ACCORDION: FreeReedSpec = FreeReedSpec {
+  reeds: &[rank(-14.0, 0, 0.8), rank(0.0, 0, 1.0), rank(13.0, 0, 0.8)],
+  slot: 0.45,
+  asym: 0.5,
+  dynamics: 0.6,
+  attack: 0.04,
+  release: 0.06,
+  noise: 0.02,
+  tone: 5_500.0,
+  formants: &[
+    Formant {
+      hz: 1_200.0,
+      q: 1.0,
+      db: 4.0,
+    },
+    Formant {
+      hz: 3_000.0,
+      q: 2.0,
+      db: 3.0,
+    },
+  ],
+  vibrato_hz: 0.0,
+  vibrato_cents: 0.0,
+  tremolo: 0.0,
+  level: 1.0,
+};
+
+// Harmonica: one reed per hole, played into the player's mouth, whose
+// cavity is a strong resonance; breathy, with a little hand tremolo.
+const HARMONICA: FreeReedSpec = FreeReedSpec {
+  reeds: &[rank(0.0, 0, 1.0)],
+  slot: 0.55,
+  asym: 0.25,
+  dynamics: 0.8,
+  attack: 0.03,
+  release: 0.05,
+  noise: 0.06,
+  tone: 4_500.0,
+  formants: &[
+    Formant {
+      hz: 900.0,
+      q: 1.5,
+      db: 6.0,
+    },
+    Formant {
+      hz: 2_200.0,
+      q: 2.0,
+      db: 4.0,
+    },
+  ],
+  vibrato_hz: 5.0,
+  vibrato_cents: 6.0,
+  tremolo: 0.15,
+  level: 1.0,
+};
+
+// Tango accordion (bandoneon): dry octave-paired reeds, darker and breathier.
+const BANDONEON: FreeReedSpec = FreeReedSpec {
+  reeds: &[rank(0.0, 0, 1.0), rank(3.0, 1, 0.55)],
+  slot: 0.35,
+  asym: 0.6,
+  dynamics: 0.7,
+  attack: 0.06,
+  release: 0.08,
+  noise: 0.03,
+  tone: 3_500.0,
+  formants: &[Formant {
+    hz: 700.0,
+    q: 1.0,
+    db: 4.0,
+  }],
+  ..ACCORDION
+};
+
+// Reed organ (harmonium): large reed cells, foot-pumped — mellow, steady,
+// with a céleste rank tuned a few cents sharp.
+const REED_ORGAN: FreeReedSpec = FreeReedSpec {
+  reeds: &[rank(0.0, 0, 1.0), rank(4.0, 0, 0.6)],
+  slot: 0.3,
+  asym: 0.7,
+  dynamics: 0.3,
+  attack: 0.08,
+  release: 0.12,
+  noise: 0.015,
+  tone: 2_500.0,
+  formants: &[Formant {
+    hz: 500.0,
+    q: 0.8,
+    db: 3.0,
+  }],
+  ..ACCORDION
+};
+
+// ---- synth stacks ---------------------------------------------------------
+
+const SYNTH_BASS2_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Square, 0.0, 0.6),
+  OscSpec::at(Wave::Sine, 0.0, 0.7, -1),
+];
+
+const SYNTH_STRINGS2_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Square, -14.0, 0.5),
+  OscSpec::new(Wave::Square, 14.0, 0.5),
+  OscSpec::at(Wave::Saw, 0.0, 0.3, -1),
+];
+
+// Orchestra hit: strings and brass stacked over three octaves with an open
+// fifth, a drum thump and a burst of noise — the sampled tutti chord. The
+// bright upper octave dies faster than the body, as the sample's does.
+const ORCH_HIT_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Saw, -8.0, 0.6),
+  OscSpec::new(Wave::Saw, 8.0, 0.6),
+  OscSpec::at(Wave::Saw, 0.0, 0.5, -1),
+  OscSpec::at(Wave::Saw, 702.0, 0.35, 0),
+  OscSpec::perc(Wave::Square, 3.0, 0.4, 1, 0.6),
+  OscSpec::perc(Wave::Sine, 0.0, 0.8, -2, 0.3),
+  OscSpec::perc(Wave::Noise, 0.0, 0.5, 0, 0.1),
+];
+
+const SYNTH_BRASS_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Saw, -6.0, 0.5),
+  OscSpec::new(Wave::Saw, 6.0, 0.5),
+];
+
+const SYNTH_BRASS2_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Square, -4.0, 0.5),
+  OscSpec::new(Wave::Saw, 4.0, 0.5),
+];
+
+// Calliope: steam whistles — round, breathy, with a quick vibrato.
+const CALLIOPE_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Triangle, 0.0, 1.0),
+  OscSpec::at(Wave::Sine, 0.0, 0.3, 1),
+  OscSpec::new(Wave::Noise, 0.0, 0.12),
+];
+
+// Chiff lead: a hollow square with a burst of air as each note speaks.
+const CHIFF_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Square, 0.0, 0.7),
+  OscSpec::at(Wave::Triangle, 0.0, 0.3, 1),
+  OscSpec::perc(Wave::Noise, 0.0, 0.6, 0, 0.05),
+];
+
+const CHARANG_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Saw, 0.0, 1.0),
+  OscSpec::at(Wave::Saw, 5.0, 0.3, 1),
+];
+
+const BASS_LEAD_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Saw, 0.0, 1.0),
+  OscSpec::at(Wave::Square, 0.0, 0.8, -1),
+];
+
+const WARM_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Saw, -7.0, 0.5),
+  OscSpec::new(Wave::Saw, 7.0, 0.5),
+  OscSpec::at(Wave::Triangle, 0.0, 0.4, -1),
+];
+
+const POLY_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Saw, -5.0, 0.5),
+  OscSpec::new(Wave::Square, 5.0, 0.5),
+];
+
+const BRIGHT_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Saw, -6.0, 0.5),
+  OscSpec::new(Wave::Saw, 6.0, 0.5),
+  OscSpec::at(Wave::Saw, 0.0, 0.4, 1),
+];
+
+// Pad 5 (bowed): the string section with long, light, sul tasto bows.
+const BOWED_PAD: BowSpec = BowSpec {
+  attack: 0.7,
+  release: 1.0,
+  pressure: 0.65,
+  brightness: 8.0,
+  vibrato_cents: 5.0,
+  vibrato_delay: 0.6,
+  ..STRING_ENSEMBLE
+};
+
+const fn filter_lfo(rate: f32, depth: f32) -> Option<LfoSpec> {
+  Some(LfoSpec {
+    rate,
+    depth,
+    target: LfoTarget::Filter,
+    delay: 0.0,
+  })
+}
+
+const fn amp_lfo(rate: f32, depth: f32) -> Option<LfoSpec> {
+  Some(LfoSpec {
+    rate,
+    depth,
+    target: LfoTarget::Amp,
+    delay: 0.0,
+  })
+}
+
+const LESLIE_SLOW: LeslieSpec = LeslieSpec { fast: false };
+const LESLIE_FAST: LeslieSpec = LeslieSpec { fast: true };
 
 // ---- patch table ---------------------------------------------------------
 
@@ -1981,6 +2386,7 @@ const fn patch_for(prog: u8) -> Patch {
         res: 0.6,
         key_track: 0.5,
         env_amount: 0.0,
+        vel_track: 0.0,
       }))
       .with_drive(1.5),
 
@@ -1994,15 +2400,17 @@ const fn patch_for(prog: u8) -> Patch {
     14 => modal(0.75, TUBULAR_BELLS),
     15 => plucked(TRI, 1.3, PLUCK_DULCIMER),
 
-    // 16..23 — Organs
+    // 16..23 — Organs. The tonewheel organs play through a Leslie cabinet
+    // (chorale for 16/17, tremolo for 18; the mod wheel switches to fast).
     16 => p(
       DRAWBAR_OSC,
       EnvSpec::adsr(0.005, 0.05, 1.0, 0.03),
       None,
-      vibrato(0.8, 0.004, 0.0), // Leslie on slow (chorale)
+      None,
       None,
       0.48,
-    ),
+    )
+    .with_leslie(LESLIE_SLOW),
     17 => p(
       PERC_ORGAN_OSC,
       EnvSpec::adsr(0.003, 0.05, 1.0, 0.02),
@@ -2010,16 +2418,18 @@ const fn patch_for(prog: u8) -> Patch {
       None,
       None,
       0.6,
-    ),
+    )
+    .with_leslie(LESLIE_SLOW),
     18 => p(
       ROCK_ORGAN_OSC,
       EnvSpec::adsr(0.005, 0.05, 1.0, 0.03),
-      lp(5_000.0, 0.7, 0.0, 0.0), // Leslie horn / speaker roll-off
-      vibrato(6.7, 0.003, 0.0),   // Leslie on fast (tremolo)
+      lp(5_000.0, 0.7, 0.0, 0.0), // speaker roll-off
+      None,
       None,
       0.33,
     )
-    .with_drive(3.0),
+    .with_drive(3.0)
+    .with_leslie(LESLIE_FAST),
     19 => p(
       CHURCH_ORGAN_OSC,
       EnvSpec::adsr(0.06, 0.1, 1.0, 0.25),
@@ -2028,32 +2438,10 @@ const fn patch_for(prog: u8) -> Patch {
       None,
       0.8,
     ),
-    20 => p(
-      REED_ORGAN_OSC,
-      EnvSpec::adsr(0.05, 0.1, 0.95, 0.12),
-      lp(2_000.0, 1.1, 0.5, 0.0),
-      None,
-      None,
-      0.4,
-    ),
-    21 | 22 => p(
-      // accordion / harmonica
-      ACCORDION_OSC,
-      EnvSpec::adsr(0.05, 0.1, 0.85, 0.1),
-      lp(3_000.0, 0.8, 0.5, 0.0),
-      vibrato(5.5, 0.02, 0.2),
-      None,
-      0.6,
-    ),
-    23 => p(
-      // tango accordion
-      TANGO_OSC,
-      EnvSpec::adsr(0.05, 0.1, 0.85, 0.15),
-      lp(2_800.0, 0.9, 0.5, 0.0),
-      vibrato(6.0, 0.025, 0.2),
-      None,
-      0.6,
-    ),
+    20 => reed(0.45, REED_ORGAN),
+    21 => reed(0.4, ACCORDION),
+    22 => reed(0.45, HARMONICA),
+    23 => reed(0.45, BANDONEON),
 
     // 24..31 — Guitars (Karplus-Strong strings)
     24 => {
@@ -2100,14 +2488,23 @@ const fn patch_for(prog: u8) -> Patch {
     37 => plucked(SAW, 1.6, PLUCK_POP)
       .with_filter(lp(6_000.0, 1.2, 0.0, 0.0))
       .with_drive(2.0),
-    38 | 39 => p(
-      // synth bass 1/2
-      SQR,
-      EnvSpec::adsr(0.005, 0.4, 0.4, 0.1),
-      lp(1_200.0, 1.5, 0.4, 0.6),
+    // Synth bass 1: a resonant saw whose filter snaps open on each note.
+    38 => p(
+      SAW,
+      EnvSpec::adsr(0.003, 0.3, 0.5, 0.08),
+      lpv(300.0, 3.0, 0.3, 0.9, 1.0),
       None,
       None,
       0.7,
+    ),
+    // Synth bass 2: square over a sub-octave sine, round and heavy.
+    39 => p(
+      SYNTH_BASS2_OSC,
+      EnvSpec::adsr(0.005, 0.5, 0.6, 0.1),
+      lpv(900.0, 1.0, 0.3, 0.3, 0.8),
+      None,
+      None,
+      0.75,
     ),
 
     // 40..47 — Solo strings
@@ -2124,41 +2521,36 @@ const fn patch_for(prog: u8) -> Patch {
     // 48..55 — Ensemble
     48 => bowed(0.63, STRING_ENSEMBLE),
     49 => bowed(0.82, SLOW_STRINGS),
-    50 | 51 => p(
-      // synth strings
+    50 => p(
+      // synth strings 1: bright detuned saws
       ENS_OSC,
-      EnvSpec::adsr(0.2, 0.5, 0.85, 0.5),
-      lp(3_000.0, 0.8, 0.5, 0.0),
-      vibrato(5.5, 0.02, 0.3),
+      EnvSpec::adsr(0.08, 0.5, 0.85, 0.4),
+      lpv(4_000.0, 0.8, 0.5, 0.0, 0.6),
+      vibrato(5.5, 0.01, 0.3),
       None,
       0.55,
     ),
-    52 | 53 => p(
-      // choir aahs / voice oohs
-      CHOIR_OSC,
-      EnvSpec::adsr(0.12, 0.3, 0.85, 0.4),
-      lp(2_200.0, 1.2, 0.5, 0.0),
-      vibrato(5.5, 0.015, 0.4),
+    51 => p(
+      // synth strings 2: slow, dark, wide pulse ensemble
+      SYNTH_STRINGS2_OSC,
+      EnvSpec::adsr(0.35, 0.8, 0.8, 0.8),
+      lpv(2_000.0, 0.9, 0.5, 0.2, 0.5),
+      vibrato(4.5, 0.008, 0.5),
       None,
       0.55,
     ),
-    54 => p(
-      // synth voice
-      ENS_OSC,
-      EnvSpec::adsr(0.1, 0.3, 0.85, 0.3),
-      lp(2_500.0, 1.0, 0.5, 0.0),
-      vibrato(5.5, 0.02, 0.3),
-      None,
-      0.55,
-    ),
+    52 => choir(0.7, CHOIR_AAHS),
+    53 => choir(0.7, VOICE_OOHS),
+    54 => choir(0.7, SYNTH_VOICE),
     55 => p(
-      // orchestra hit
-      ENS_OSC,
-      EnvSpec::adsr(0.005, 0.6, 0.0, 0.2),
-      lp(3_500.0, 0.8, 0.5, 0.5),
+      // Rings out for about a second whatever the note length (a hit is a
+      // one-shot sample); the filter starts wide open and closes with it.
+      ORCH_HIT_OSC,
+      EnvSpec::adsr(0.002, 1.6, 0.0, 1.2),
+      lpv(3_000.0, 0.8, 0.3, 1.0, 0.6),
       None,
       None,
-      0.7,
+      0.8,
     ),
 
     // 56..63 — Brass
@@ -2172,17 +2564,27 @@ const fn patch_for(prog: u8) -> Patch {
       res: 1.5,
       key_track: 0.3,
       env_amount: 0.0,
+      vel_track: 0.0,
     })),
     60 => wind(0.46, FRENCH_HORN),
     61 => wind(1.07, BRASS_SECTION),
-    62 | 63 => p(
-      // synth brass
-      SAW,
-      EnvSpec::adsr(0.04, 0.2, 0.85, 0.15),
-      lp(2_500.0, 1.2, 0.6, 0.6),
+    62 => p(
+      // synth brass 1: the filter swells open and settles
+      SYNTH_BRASS_OSC,
+      EnvSpec::adsr(0.03, 0.3, 0.75, 0.15),
+      lpv(900.0, 1.3, 0.5, 0.8, 1.0),
       None,
       None,
       0.6,
+    ),
+    63 => p(
+      // synth brass 2: softer and slower
+      SYNTH_BRASS2_OSC,
+      EnvSpec::adsr(0.08, 0.4, 0.8, 0.25),
+      lpv(1_400.0, 0.9, 0.5, 0.4, 0.7),
+      None,
+      None,
+      0.55,
     ),
 
     // 64..71 — Reed
@@ -2210,7 +2612,7 @@ const fn patch_for(prog: u8) -> Patch {
       // square lead
       SQR,
       EnvSpec::adsr(0.005, 0.1, 0.9, 0.1),
-      lp(3_000.0, 0.9, 0.5, 0.0),
+      lpv(3_000.0, 0.9, 0.5, 0.0, 0.8),
       None,
       None,
       0.6,
@@ -2219,105 +2621,184 @@ const fn patch_for(prog: u8) -> Patch {
       // saw lead
       SAW,
       EnvSpec::adsr(0.005, 0.1, 0.9, 0.1),
-      lp(3_500.0, 0.9, 0.5, 0.0),
+      lpv(3_500.0, 0.9, 0.5, 0.0, 0.8),
       None,
       None,
       0.6,
     ),
-    82 | 83 => p(
-      // calliope / chiff
-      TRI,
-      EnvSpec::adsr(0.01, 0.1, 0.9, 0.15),
-      lp(2_500.0, 0.8, 0.5, 0.0),
-      vibrato(5.5, 0.015, 0.2),
+    82 => p(
+      CALLIOPE_OSC,
+      EnvSpec::adsr(0.02, 0.1, 0.9, 0.15),
+      lp(3_500.0, 0.7, 0.5, 0.0),
+      vibrato(6.0, 0.012, 0.1),
       None,
       0.55,
     ),
-    84 | 85 => p(
-      // charang / voice
-      SAW,
-      EnvSpec::adsr(0.01, 0.2, 0.85, 0.15),
-      lp(2_500.0, 1.2, 0.5, 0.0),
-      vibrato(5.0, 0.015, 0.3),
+    83 => p(
+      CHIFF_OSC,
+      EnvSpec::adsr(0.005, 0.2, 0.8, 0.15),
+      lpv(2_500.0, 1.0, 0.5, 0.3, 0.8),
+      vibrato(5.5, 0.01, 0.4),
       None,
       0.55,
     ),
-    86 | 87 => p(
-      // fifths / bass+lead
+    84 => p(
+      // charang: an overdriven, guitar-like saw
+      CHARANG_OSC,
+      EnvSpec::adsr(0.003, 0.3, 0.8, 0.2),
+      lpv(3_000.0, 1.2, 0.3, 0.3, 0.8),
+      None,
+      None,
+      0.45,
+    )
+    .with_drive(4.0),
+    85 => choir(0.75, VOICE_LEAD),
+    86 => p(
+      // fifths
       FIFTHS_OSC,
       EnvSpec::adsr(0.01, 0.2, 0.85, 0.15),
-      lp(2_500.0, 1.0, 0.5, 0.0),
+      lpv(2_500.0, 1.0, 0.5, 0.0, 0.8),
+      None,
+      None,
+      0.55,
+    ),
+    87 => p(
+      // bass + lead: saw over a square an octave down, resonant
+      BASS_LEAD_OSC,
+      EnvSpec::adsr(0.005, 0.3, 0.7, 0.15),
+      lpv(1_500.0, 2.0, 0.4, 0.6, 1.0),
       None,
       None,
       0.55,
     ),
 
     // 88..95 — Synth pad
-    88..=95 => p(
+    88 => p(
+      // new age: a glassy FM bell inside a soft pad
+      SINE,
+      EnvSpec::adsr(0.05, 2.0, 0.6, 1.5),
+      lp(5_000.0, 0.7, 0.3, 0.0),
+      vibrato(4.0, 0.003, 0.5),
+      Some(FmSpec::new(35, 20)),
+      0.5,
+    ),
+    89 => p(
+      // warm
+      WARM_OSC,
+      EnvSpec::adsr(0.5, 1.0, 0.85, 1.2),
+      lpv(1_100.0, 0.8, 0.4, 0.2, 0.5),
+      vibrato(4.0, 0.004, 0.5),
+      None,
+      0.55,
+    ),
+    90 => p(
+      // polysynth: brassy, with a decaying filter sweep
+      POLY_OSC,
+      EnvSpec::adsr(0.01, 0.6, 0.6, 0.4),
+      lpv(1_200.0, 1.5, 0.4, 0.7, 1.0),
+      None,
+      None,
+      0.5,
+    ),
+    91 => choir(0.7, CHOIR_PAD),
+    92 => bowed(0.75, BOWED_PAD),
+    93 => p(
+      // metallic: inharmonic FM
+      SINE,
+      EnvSpec::adsr(0.3, 1.5, 0.7, 1.5),
+      lp(4_000.0, 0.8, 0.3, 0.0),
+      None,
+      Some(FmSpec::new(14, 30)),
+      0.5,
+    ),
+    94 => choir(0.7, HALO_PAD),
+    95 => p(
+      // sweep: a resonant filter slowly opening and closing
       PAD_OSC,
       EnvSpec::adsr(0.6, 1.0, 0.8, 1.0),
-      lp(2_000.0, 1.2, 0.5, 0.4),
-      Some(LfoSpec {
-        rate: 0.5,
-        depth: 200.0, // cutoff modulation in Hz
-        target: LfoTarget::Filter,
-        delay: 0.0,
-      }),
+      lpv(1_200.0, 2.5, 0.3, 0.0, 0.3),
+      filter_lfo(0.15, 1_500.0),
       None,
       0.5,
     ),
 
     // 96..103 — Synth FX
-    96 | 97 => p(
-      // rain / soundtrack
+    96 => p(
+      // rain: glassy FM droplets shimmering
+      SINE,
+      EnvSpec::adsr(0.005, 0.8, 0.3, 1.0),
+      lpv(6_000.0, 0.8, 0.3, 0.0, 0.5),
+      amp_lfo(7.0, 0.3),
+      Some(FmSpec::new(70, 15)),
+      0.5,
+    ),
+    97 => p(
+      // soundtrack: dark, slow pad
       PAD_OSC,
-      EnvSpec::adsr(1.0, 1.5, 0.7, 1.5),
-      lp(1_800.0, 1.2, 0.5, 0.5),
-      Some(LfoSpec {
-        rate: 0.3,
-        depth: 300.0,
-        target: LfoTarget::Filter,
-        delay: 0.0,
-      }),
+      EnvSpec::adsr(1.2, 2.0, 0.75, 2.0),
+      lp(1_400.0, 1.0, 0.4, 0.3),
+      filter_lfo(0.2, 250.0),
       None,
       0.5,
     ),
-    98 | 99 => p(
-      // crystal / atmosphere
+    98 => p(
+      // crystal
       CRYSTAL_OSC,
-      EnvSpec::adsr(0.05, 1.5, 0.4, 1.0),
+      EnvSpec::adsr(0.005, 1.5, 0.4, 1.0),
       lp(3_000.0, 1.0, 0.5, 0.0),
       None,
       Some(FmSpec::new(30, 30)),
       0.55,
     ),
-    100 | 101 => p(
-      // brightness / goblins
-      SAW,
-      EnvSpec::adsr(0.5, 1.0, 0.8, 1.0),
-      lp(2_500.0, 1.5, 0.5, 0.5),
-      Some(LfoSpec {
-        rate: 1.0,
-        depth: 400.0,
-        target: LfoTarget::Filter,
-        delay: 0.0,
-      }),
+    99 => p(
+      // atmosphere: a plucked FM tone that blooms into a pad
+      SINE,
+      EnvSpec::adsr(0.01, 2.5, 0.5, 1.5),
+      lp(3_000.0, 0.8, 0.4, 0.3),
+      vibrato(4.5, 0.003, 0.4),
+      Some(FmSpec::new(20, 15)),
+      0.55,
+    ),
+    100 => p(
+      // brightness
+      BRIGHT_OSC,
+      EnvSpec::adsr(0.3, 1.0, 0.8, 1.0),
+      lpv(6_000.0, 1.0, 0.5, 0.0, 0.5),
+      vibrato(5.0, 0.003, 0.3),
+      None,
+      0.45,
+    ),
+    101 => p(
+      // goblins: a slow, wobbling resonance
+      PAD_OSC,
+      EnvSpec::adsr(1.5, 1.0, 0.8, 1.5),
+      lp(900.0, 4.0, 0.0, 0.0),
+      filter_lfo(0.4, 600.0),
       None,
       0.5,
     ),
-    102 | 103 => p(
-      // echoes / sci-fi
+    102 => p(
+      // echoes: pulsing repeats
       PAD_OSC,
-      EnvSpec::adsr(0.4, 1.0, 0.6, 1.5),
+      EnvSpec::adsr(0.01, 1.5, 0.5, 2.0),
       lp(2_500.0, 1.0, 0.5, 0.3),
-      Some(LfoSpec {
-        rate: 0.4,
-        depth: 300.0,
-        target: LfoTarget::Filter,
-        delay: 0.0,
-      }),
+      amp_lfo(2.5, 0.7),
       None,
       0.5,
+    ),
+    103 => p(
+      // sci-fi: FM with a slow pitch wobble
+      SINE,
+      EnvSpec::adsr(0.3, 1.0, 0.7, 1.5),
+      lp(3_500.0, 1.0, 0.3, 0.0),
+      Some(LfoSpec {
+        rate: 0.5,
+        depth: 0.1,
+        target: LfoTarget::Pitch,
+        delay: 0.0,
+      }),
+      Some(FmSpec::new(15, 40)),
+      0.45,
     ),
 
     // 104..111 — Ethnic
@@ -2345,131 +2826,18 @@ const fn patch_for(prog: u8) -> Patch {
     115 => modal(1.08, WOODBLOCK),
     116 => modal(0.88, TAIKO),
     117 => modal(1.17, MELODIC_TOM),
-    118 => p(
-      // synth drum
-      SINE,
-      EnvSpec::adsr(0.002, 0.4, 0.0, 0.1),
-      lp(1_500.0, 1.5, 0.5, 0.0),
-      None,
-      None,
-      0.7,
-    ),
-    119 => p(
-      // reverse cymbal — very rough approximation
-      NOISE_OSC,
-      EnvSpec::adsr(0.8, 0.05, 0.0, 0.05),
-      Some(FilterSpec {
-        mode: FilterMode::High,
-        cutoff: 5_000.0,
-        res: 0.7,
-        key_track: 0.0,
-        env_amount: 0.0,
-      }),
-      None,
-      None,
-      0.4,
-    ),
+    118 => fx(1.0, FxKind::SynthDrum),
+    119 => fx(0.6, FxKind::ReverseCymbal),
 
     // 120..127 — Sound FX
-    120 => p(
-      // guitar fret noise
-      NOISE_OSC,
-      EnvSpec::adsr(0.001, 0.15, 0.0, 0.05),
-      lp(2_500.0, 0.7, 0.0, 0.0),
-      None,
-      None,
-      0.4,
-    ),
-    121 => p(
-      // breath noise
-      NOISE_OSC,
-      EnvSpec::adsr(0.05, 0.5, 0.0, 0.1),
-      Some(FilterSpec {
-        mode: FilterMode::Band,
-        cutoff: 1_500.0,
-        res: 1.0,
-        key_track: 0.0,
-        env_amount: 0.0,
-      }),
-      None,
-      None,
-      0.35,
-    ),
-    122 => p(
-      // seashore
-      NOISE_OSC,
-      EnvSpec::adsr(0.5, 1.0, 0.6, 1.0),
-      lp(1_500.0, 0.7, 0.0, 0.0),
-      Some(LfoSpec {
-        rate: 0.2,
-        depth: 500.0,
-        target: LfoTarget::Filter,
-        delay: 0.0,
-      }),
-      None,
-      0.4,
-    ),
-    123 => p(
-      // bird tweet — high FM
-      SINE,
-      EnvSpec::adsr(0.005, 0.2, 0.0, 0.05),
-      None,
-      Some(LfoSpec {
-        rate: 12.0,
-        depth: 0.05,
-        target: LfoTarget::Pitch,
-        delay: 0.0,
-      }),
-      Some(FmSpec::new(30, 30)),
-      0.5,
-    ),
-    124 => p(
-      // telephone ring
-      SINE,
-      EnvSpec::adsr(0.01, 0.05, 0.85, 0.05),
-      None,
-      None,
-      None,
-      0.5,
-    ),
-    125 => p(
-      // helicopter
-      NOISE_OSC,
-      EnvSpec::adsr(0.05, 0.1, 0.85, 0.2),
-      lp(800.0, 1.5, 0.0, 0.0),
-      Some(LfoSpec {
-        rate: 8.0,
-        depth: 0.7,
-        target: LfoTarget::Amp,
-        delay: 0.0,
-      }),
-      None,
-      0.5,
-    ),
-    126 => p(
-      // applause
-      NOISE_OSC,
-      EnvSpec::adsr(0.3, 0.5, 0.6, 0.5),
-      Some(FilterSpec {
-        mode: FilterMode::High,
-        cutoff: 1_500.0,
-        res: 0.7,
-        key_track: 0.0,
-        env_amount: 0.0,
-      }),
-      None,
-      None,
-      0.4,
-    ),
-    _ => p(
-      // 127 — gunshot
-      NOISE_OSC,
-      EnvSpec::adsr(0.001, 0.2, 0.0, 0.05),
-      lp(2_000.0, 1.5, 0.0, 0.5),
-      None,
-      None,
-      0.6,
-    ),
+    120 => fx(0.9, FxKind::FretNoise),
+    121 => fx(0.5, FxKind::BreathNoise),
+    122 => fx(1.8, FxKind::Seashore),
+    123 => fx(0.8, FxKind::BirdTweet),
+    124 => fx(1.0, FxKind::Telephone),
+    125 => fx(0.8, FxKind::Helicopter),
+    126 => fx(0.8, FxKind::Applause),
+    _ => fx(1.0, FxKind::Gunshot),
   }
 }
 
@@ -2708,6 +3076,7 @@ mod sound_tests {
       (42, &[36, 55, 76]), // cello
       (43, &[28, 43, 60]), // contrabass
       (48, &[36, 62, 91]), // string ensemble
+      (92, &[48, 72]),     // bowed pad
       (110, &[55, 91]),    // fiddle
       (56, &[55, 82]),     // trumpet
       (57, &[40, 72]),     // trombone
@@ -2754,6 +3123,95 @@ mod sound_tests {
         }
       }
     }
+  }
+
+  /// Programs that used to share one patch must now sound different.
+  #[test]
+  fn former_duplicates_differ() {
+    let mut pairs = vec![
+      (21u8, 22u8),
+      (21, 23),
+      (20, 21),
+      (38, 39),
+      (50, 51),
+      (52, 53),
+      (52, 54),
+      (82, 83),
+      (84, 85),
+      (86, 87),
+      (96, 97),
+      (98, 99),
+      (100, 101),
+      (102, 103),
+    ];
+    for a in 88u8..=95 {
+      for b in a + 1..=95 {
+        pairs.push((a, b));
+      }
+    }
+    for (a, b) in pairs {
+      let d = profile_distance(a, b);
+      assert!(d > 3.0, "programs {a} and {b} differ by only {d:.1} dB");
+    }
+  }
+
+  /// Choirs and free reeds speak on their note.
+  #[test]
+  fn choirs_and_free_reeds_are_in_tune() {
+    for prog in [20u8, 21, 22, 23, 52, 53, 54, 85] {
+      for note in [48u8, 69] {
+        let x = render(prog, note, 90, 1.0, 1.0);
+        let seg = &x[(0.4 * SR) as usize..(0.95 * SR) as usize];
+        let f = 440.0 * 2f32.powf((note as f32 - 69.0) / 12.0);
+        let cents = 1200.0 * (pitch_near(seg, f) / f).log2();
+        assert!(rms(seg) > 1e-3, "program {prog} note {note}: silent");
+        assert!(
+          cents.abs() < 15.0,
+          "program {prog} note {note}: {cents:+.1} cents"
+        );
+      }
+    }
+  }
+
+  /// "Ah" carries more energy around 1 kHz than "ooh".
+  #[test]
+  fn aahs_are_brighter_than_oohs() {
+    let ah = render(52, 57, 90, 1.0, 1.0);
+    let oo = render(53, 57, 90, 1.0, 1.0);
+    let w = |x: &[f32]| mean_freq(&x[(0.4 * SR) as usize..]);
+    assert!(
+      w(&ah) > 1.3 * w(&oo),
+      "ah {} Hz vs oo {} Hz",
+      w(&ah),
+      w(&oo)
+    );
+  }
+
+  /// Synth patches with velocity tracking get brighter when played harder.
+  #[test]
+  fn synth_filters_follow_velocity() {
+    for prog in [38u8, 62, 81, 90] {
+      let soft = render(prog, 48, 40, 0.6, 0.5);
+      let hard = render(prog, 48, 120, 0.6, 0.5);
+      let (fs, fh) = (mean_freq(&soft[2_000..]), mean_freq(&hard[2_000..]));
+      assert!(
+        fh > 1.3 * fs,
+        "program {prog}: soft {fs:.0} Hz, hard {fh:.0} Hz"
+      );
+    }
+  }
+
+  /// Free reeds are brighter when played louder (the bellows pressure
+  /// widens the reed's swing past the slot).
+  #[test]
+  fn accordion_brightens_with_pressure() {
+    let soft = render(21, 57, 35, 1.0, 1.0);
+    let hard = render(21, 57, 120, 1.0, 1.0);
+    let (fs, fh) = (
+      mean_freq(&soft[(0.3 * SR) as usize..]),
+      mean_freq(&hard[(0.3 * SR) as usize..]),
+    );
+    assert!(fh > 1.1 * fs, "soft {fs:.0} Hz, hard {fh:.0} Hz");
   }
 
   #[test]

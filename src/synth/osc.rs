@@ -78,7 +78,7 @@ impl Osc {
 }
 
 #[inline]
-fn poly_blep(t: f32, dt: f32) -> f32 {
+pub(crate) fn poly_blep(t: f32, dt: f32) -> f32 {
   if dt <= 0.0 {
     return 0.0;
   }

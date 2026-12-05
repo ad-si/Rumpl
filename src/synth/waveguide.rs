@@ -186,6 +186,30 @@ impl Biquad {
     )
   }
 
+  /// RBJ band-pass with 0 dB gain at its centre `hz`.
+  pub fn bandpass(hz: f32, q: f32, sr: f32) -> Self {
+    let w = Self::w(hz, sr);
+    let al = w.sin() / (2.0 * q);
+    Self::from([al, 0.0, -al], [1.0 + al, -2.0 * w.cos(), 1.0 - al])
+  }
+
+  /// Complex frequency response (re, im) at `hz`.
+  pub fn response(&self, hz: f32, sr: f32) -> (f32, f32) {
+    let w = TAU * hz / sr;
+    let (c1, s1, c2, s2) =
+      (w.cos(), -w.sin(), (2.0 * w).cos(), -(2.0 * w).sin());
+    let (nr, ni) = (
+      self.b0 + self.b1 * c1 + self.b2 * c2,
+      self.b1 * s1 + self.b2 * s2,
+    );
+    let (dr, di) = (
+      1.0 + self.a1 * c1 + self.a2 * c2,
+      self.a1 * s1 + self.a2 * s2,
+    );
+    let d = dr * dr + di * di;
+    ((nr * dr + ni * di) / d, (ni * dr - nr * di) / d)
+  }
+
   /// Unity-peak two-pole resonator with poles at radius `r` (a mass-spring:
   /// a lip or a reed); zeros at DC and Nyquist.
   pub fn reson(hz: f32, r: f32, sr: f32) -> Self {
