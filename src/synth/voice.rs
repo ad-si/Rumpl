@@ -2,7 +2,7 @@ use crate::synth::bowed::Bowed;
 use crate::synth::channel::Channel;
 use crate::synth::choir::Choir;
 use crate::synth::cymbal::Cymbal;
-use crate::synth::drums::DrumPatch;
+use crate::synth::drums::{DrumPatch, DrumSound};
 use crate::synth::env::Env;
 use crate::synth::env::EnvSpec;
 use crate::synth::filter::Svf;
@@ -10,6 +10,7 @@ use crate::synth::fx::Fx;
 use crate::synth::modal::Modal;
 use crate::synth::osc::{FmOp, Osc, Wave};
 use crate::synth::patches::{LfoTarget, Patch};
+use crate::synth::perc::Perc;
 use crate::synth::piano::Piano;
 use crate::synth::reed::FreeReed;
 use crate::synth::wind::Wind;
@@ -307,17 +308,10 @@ enum VoiceKind {
     lfo: Option<LfoState>,
     drive: Option<Drive>,
   },
-  Drum {
-    tone: Option<Osc>,
-    noise: Option<Osc>,
-    tone_freq_base: f32,
-    sweep_from: f32,
-    sweep_inv_time: f32,
-    sweep_t: f32,
-    filter: Svf,
-    tone_mix: f32,
-    noise_mix: f32,
+  Perc {
+    model: Box<Perc>,
     group: u8,
+    pan: f32,
   },
   Plucked {
     strings: Vec<KsString>,
@@ -354,6 +348,7 @@ enum VoiceKind {
   Cymbal {
     model: Box<Cymbal>,
     group: u8,
+    pan: f32,
   },
 }
 
@@ -654,65 +649,32 @@ impl Voice {
     patch: &DrumPatch,
     started_at: u64,
   ) -> Self {
-    if let Some(spec) = patch.cymbal {
-      return Self {
-        kind: VoiceKind::Cymbal {
-          model: {
-            let mut c = Box::new(Cymbal::new(spec, sr));
-            c.strike(velocity, started_at);
-            c
-          },
-          group: patch.group,
-        },
-        env: Env::new(patch.env, sr),
-        sr,
-        channel,
-        note,
-        velocity,
-        started_at,
-        released: true,
-        held_by_sustain: false,
-        patch_gain: patch.gain,
-        mod_phase: 0.0,
-      };
-    }
-    let tone_osc = patch.tone.map(|t| {
-      let mut o = Osc::new(t.wave, sr);
-      o.set_freq(t.freq * patch.sweep.from);
-      o
-    });
-    let noise = if patch.noise_mix > 0.0 {
-      Some(Osc::new(Wave::Noise, sr))
-    } else {
-      None
-    };
-    let filter =
-      Svf::new(patch.filter.mode, sr, patch.filter.cutoff, patch.filter.res);
-    let mut env = Env::new(patch.env, sr);
-    env.note_on();
-    Self {
-      kind: VoiceKind::Drum {
-        tone: tone_osc,
-        noise,
-        tone_freq_base: patch.tone.map_or(0.0, |t| t.freq),
-        sweep_from: patch.sweep.from,
-        sweep_inv_time: if patch.sweep.time > 0.0 {
-          1.0 / (patch.sweep.time * sr)
-        } else {
-          1e9
-        },
-        sweep_t: 0.0,
-        filter,
-        tone_mix: patch.tone.map_or(0.0, |t| t.mix),
-        noise_mix: patch.noise_mix,
-        group: patch.group,
+    let (group, pan) = (patch.group, patch.pan);
+    let kind = match patch.sound {
+      DrumSound::Cymbal(spec) => {
+        let mut c = Box::new(Cymbal::new(spec, sr));
+        c.strike(velocity, started_at);
+        VoiceKind::Cymbal {
+          model: c,
+          group,
+          pan,
+        }
+      }
+      DrumSound::Perc(spec) => VoiceKind::Perc {
+        model: Box::new(Perc::new(spec, velocity, started_at, sr)),
+        group,
+        pan,
       },
-      env,
+    };
+    Self {
+      kind,
+      env: Env::new(EnvSpec::ad(0.001, 0.1), sr),
       sr,
       channel,
       note,
       velocity,
       started_at,
+      // Drums ignore note-off; only a choke (mute group) stops them.
       released: true,
       held_by_sustain: false,
       patch_gain: patch.gain,
@@ -739,6 +701,8 @@ impl Voice {
       VoiceKind::Choir { model, .. } => model.release(),
       VoiceKind::Reed { model, .. } => model.release(),
       VoiceKind::Fx(model) => model.release(),
+      VoiceKind::Perc { model, .. } => model.damp(),
+      VoiceKind::Cymbal { model, .. } => model.damp(),
       _ => {}
     }
   }
@@ -760,6 +724,7 @@ impl Voice {
       VoiceKind::Reed { model, .. } => return model.is_silent(),
       VoiceKind::Fx(model) => return model.is_silent(),
       VoiceKind::Cymbal { model, .. } => return model.is_silent(),
+      VoiceKind::Perc { model, .. } => return model.is_silent(),
       _ => {}
     }
     if let VoiceKind::Plucked { energy, .. } = &self.kind {
@@ -792,7 +757,7 @@ impl Voice {
 
   pub fn drum_group(&self) -> u8 {
     match &self.kind {
-      VoiceKind::Drum { group, .. } | VoiceKind::Cymbal { group, .. } => *group,
+      VoiceKind::Perc { group, .. } | VoiceKind::Cymbal { group, .. } => *group,
       _ => 0,
     }
   }
@@ -879,42 +844,6 @@ impl Voice {
           let s = sample * amp;
           out[i * 2] += s * gl;
           out[i * 2 + 1] += s * gr;
-        }
-      }
-      VoiceKind::Drum {
-        tone,
-        noise,
-        tone_freq_base,
-        sweep_from,
-        sweep_inv_time,
-        sweep_t,
-        filter,
-        tone_mix,
-        noise_mix,
-        group: _,
-      } => {
-        let denom = (*tone_mix + *noise_mix).max(1e-6);
-        for i in 0..frames {
-          *sweep_t = (*sweep_t + *sweep_inv_time).min(1.0);
-          let t = *sweep_t;
-          let mult = *sweep_from + (1.0 - *sweep_from) * t;
-          if let Some(o) = tone.as_mut() {
-            o.set_freq(*tone_freq_base * mult);
-          }
-          let mut s = 0.0;
-          if let Some(o) = tone.as_mut() {
-            s += o.tick() * *tone_mix;
-          }
-          if let Some(o) = noise.as_mut() {
-            s += o.tick() * *noise_mix;
-          }
-          s /= denom;
-          s = filter.tick(s);
-          let env = self.env.tick();
-          let amp = env * total_gain;
-          let v = s * amp;
-          out[i * 2] += v * gl;
-          out[i * 2 + 1] += v * gr;
         }
       }
       VoiceKind::Plucked {
@@ -1034,13 +963,23 @@ impl Voice {
           out[i * 2 + 1] += v * gr;
         }
       }
-      VoiceKind::Cymbal { model, .. } => {
+      VoiceKind::Cymbal { model, pan, .. } => {
         // Velocity is part of each strike's excitation (a cymbal can be
         // struck again while it rings).
         let gain = self.patch_gain * chan_gain;
+        let (gl, gr) = equal_power_pan((channel.pan + *pan).clamp(-1.0, 1.0));
         model.cull();
         for i in 0..frames {
           let v = model.tick() * gain;
+          out[i * 2] += v * gl;
+          out[i * 2 + 1] += v * gr;
+        }
+      }
+      VoiceKind::Perc { model, pan, .. } => {
+        let (gl, gr) = equal_power_pan((channel.pan + *pan).clamp(-1.0, 1.0));
+        model.update_level();
+        for i in 0..frames {
+          let v = model.tick() * total_gain;
           out[i * 2] += v * gl;
           out[i * 2 + 1] += v * gr;
         }

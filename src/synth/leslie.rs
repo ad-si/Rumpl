@@ -140,7 +140,7 @@ impl Leslie {
     let sr = self.sr;
     // The beaming adds up to ~+1.5 dB on average; take it back out.
     let norm = 0.85;
-    for f in buf.chunks_exact_mut(2) {
+    for f in buf.as_chunks_mut::<2>().0 {
       let x = (f[0] + f[1]) * inv;
       // Second-order crossover; the horn gets the complement so the two
       // bands sum back to the input.

@@ -10,6 +10,7 @@ pub mod leslie;
 pub mod modal;
 pub mod osc;
 pub mod patches;
+pub mod perc;
 pub mod piano;
 pub mod reed;
 pub mod reverb;
@@ -64,7 +65,9 @@ impl Synth {
     let vel = velocity_curve(velocity);
     let voice = if ch.is_drums {
       let dp = drums::drum_patch(note);
-      if dp.cymbal.is_some() {
+      // A cymbal still ringing is struck again rather than doubled (choked
+      // ones — hi-hats — start fresh).
+      if matches!(dp.sound, drums::DrumSound::Cymbal(_)) && dp.group == 0 {
         let clock = self.sample_clock;
         if self
           .voices

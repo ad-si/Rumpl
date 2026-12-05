@@ -57,6 +57,8 @@ const SPLIT_HZ: (f32, f32) = (0.7, 4.0);
 /// weaker two octaves away (the 3 kHz wash vs. the dying 8 kHz highs).
 const FLOOR_Q: f32 = 1.6;
 const FLOOR_ORDER: usize = 3;
+/// T60 of a choked cymbal, seconds.
+const CHOKE_T60: f32 = 0.05;
 /// Lane tag of an empty slot.
 const EMPTY: u32 = u32::MAX;
 
@@ -166,6 +168,7 @@ impl Default for RotorBlock {
 #[derive(Clone, Debug)]
 pub struct Cymbal {
   spec: CymbalSpec,
+  sr: f32,
   modes: Vec<Mode>,
   blocks: Vec<RotorBlock>,
   floor: Vec<FloorBand>,
@@ -326,6 +329,7 @@ impl Cymbal {
 
     Self {
       spec: *spec,
+      sr,
       modes,
       blocks: Vec::new(),
       floor,
@@ -439,6 +443,23 @@ impl Cymbal {
       out = (out * d).tanh() / d;
     }
     out
+  }
+
+  /// Stop the cymbal quickly (a hi-hat closing, a hand grabbing the edge).
+  pub fn damp(&mut self) {
+    let d = 10f32.powf(-3.0 / (CHOKE_T60 * self.sr));
+    for blk in &mut self.blocks {
+      for j in 0..LANES {
+        blk.cr[j] *= d;
+        blk.ci[j] *= d;
+      }
+    }
+    for b in &mut self.floor {
+      b.r *= d;
+      b.r_onset *= d;
+    }
+    self.stick_coef *= d;
+    self.sizzle_coef *= d;
   }
 
   /// Drop inaudible rotors and repack the rest. Call once per render block.

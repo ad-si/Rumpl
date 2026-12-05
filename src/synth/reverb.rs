@@ -172,7 +172,12 @@ impl Reverb {
   pub fn process(&mut self, send: &[f32], out: &mut [f32]) {
     let in_gain = 1.0 / (N as f32).sqrt();
     let out_gain = WET / (N as f32).sqrt();
-    for (s, o) in send.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
+    for (s, o) in send
+      .as_chunks::<2>()
+      .0
+      .iter()
+      .zip(out.as_chunks_mut::<2>().0.iter_mut())
+    {
       let x = 0.5 * (s[0] + s[1]);
       self.predelay.write(x);
       let mut d = self.predelay.read(self.predelay_len);
