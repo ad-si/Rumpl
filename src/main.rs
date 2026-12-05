@@ -2,6 +2,7 @@ mod cli;
 
 use anyhow::Result;
 use clap::Parser;
+use rumpl::synth::drums::gm_drum_name;
 use rumpl::synth::patches::gm_program_name;
 use rumpl::{demo, midi, output};
 
@@ -27,19 +28,43 @@ fn main() -> Result<()> {
         println!("{:>3}  {}", program, gm_program_name(program));
       }
     }
-    cli::Cmd::Demo { program, out } => {
-      let out = if out.is_dir() {
-        out.join(demo::demo_filename(program))
-      } else {
-        out
-      };
-      demo::write_demo_midi(program, &out)?;
-      eprintln!(
-        "wrote demo of {} ({program}) → {}",
-        gm_program_name(program),
-        out.display()
-      );
-    }
+    cli::Cmd::Demo { program, out } => match program {
+      cli::DemoTarget::Program(program) => {
+        let out = if out.is_dir() {
+          out.join(demo::demo_filename(program))
+        } else {
+          out
+        };
+        demo::write_demo_midi(program, &out)?;
+        eprintln!(
+          "wrote demo of {} ({program}) → {}",
+          gm_program_name(program),
+          out.display()
+        );
+      }
+      cli::DemoTarget::Drums => {
+        let out = if out.is_dir() {
+          out.join(demo::DRUM_DEMO_FILENAME)
+        } else {
+          out
+        };
+        demo::write_drum_demo_midi(&out)?;
+        eprintln!("wrote demo of the drum kit → {}", out.display());
+      }
+      cli::DemoTarget::DrumSound(key) => {
+        let out = if out.is_dir() {
+          out.join(demo::drum_sound_demo_filename(key))
+        } else {
+          out
+        };
+        demo::write_drum_sound_demo_midi(key, &out)?;
+        eprintln!(
+          "wrote demo of {} (key {key}) → {}",
+          gm_drum_name(key).unwrap_or("drum"),
+          out.display()
+        );
+      }
+    },
     cli::Cmd::Render {
       file,
       out,

@@ -7,6 +7,12 @@ line, brass stabs a fanfare, pads sustain, sound-effect "instruments" just
 trigger the sound a few times, and so on. The phrase is shared within a GM
 family, so the program (timbre) is what differs from file to file.
 
+`128-drum-kit.mid` covers the GM percussion map on channel 10, which no
+program demo reaches: two bars of a rock groove, a tom fill into a crash,
+then every GM percussion key (35–81) in turn, one per beat. It is numbered 128
+only so it sorts after the program demos. Each percussion sound also has its
+own demo in [`../drums/`](../drums/readme.md).
+
 Both the `.mid` source and a compressed `.opus` render of each demo are tracked.
 Opus is used because it is a royalty-free open standard (libopus is BSD) and
 gives the smallest files — the whole set is a few MB rather than ~180 MB of WAV.
@@ -43,4 +49,5 @@ Write or render a single instrument directly:
 rumpl demo 56 .            # writes 056-trumpet.mid here
 rumpl render 056-trumpet.mid 056-trumpet.wav
 rumpl play 056-trumpet.mid
+rumpl demo drums .         # writes 128-drum-kit.mid here
 ```

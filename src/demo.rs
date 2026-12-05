@@ -14,6 +14,7 @@ use midly::{
   TrackEventKind,
 };
 
+use crate::synth::drums::gm_drum_name;
 use crate::synth::patches::gm_program_name;
 
 /// Ticks per quarter note for the generated files.
@@ -279,22 +280,126 @@ fn phrase(program: u8) -> (u32, Vec<Note>) {
   (bpm, n)
 }
 
+/// GM channel 10 (index 9), where note numbers select percussion sounds.
+const DRUM_CHANNEL: u8 = 9;
+
+/// Lowest and highest GM percussion keys (Acoustic Bass Drum … Open Triangle).
+const GM_DRUM_KEYS: std::ops::RangeInclusive<u8> = 35..=81;
+
+/// Tempo (BPM) and notes for the drum-kit demo: two bars of a rock groove, a
+/// tom fill into a crash, then every GM percussion key in turn.
+fn drum_phrase() -> (u32, Vec<Note>) {
+  const KICK: u8 = 36;
+  const SNARE: u8 = 38;
+  const CLOSED_HAT: u8 = 42;
+  const OPEN_HAT: u8 = 46;
+  const CRASH: u8 = 49;
+  // Short gates, as drum parts in real MIDI files usually have.
+  const HIT: f64 = 0.1;
+
+  let mut n = Vec::new();
+  chord(&mut n, 0.0, HIT, 110, &[CRASH, KICK]);
+  for bar in 0..2 {
+    let s = bar as f64 * 4.0;
+    for eighth in 0..8 {
+      let t = s + eighth as f64 * 0.5;
+      let last = bar == 1 && eighth == 7;
+      let hat = if last { OPEN_HAT } else { CLOSED_HAT };
+      let vel = if eighth % 2 == 0 { 96 } else { 72 };
+      chord(&mut n, t, HIT, vel, &[hat]);
+    }
+    chord(&mut n, s + 1.0, HIT, 104, &[SNARE]);
+    chord(&mut n, s + 3.0, HIT, 104, &[SNARE]);
+    // Kicks on 1 (bar 2; bar 1 already has one with the crash), the "and"
+    // of 2, and 3.
+    if bar == 1 {
+      chord(&mut n, s, HIT, 110, &[KICK]);
+    }
+    chord(&mut n, s + 1.5, HIT, 96, &[KICK]);
+    chord(&mut n, s + 2.0, HIT, 110, &[KICK]);
+  }
+  // Tom fill down the kit (high tom → low floor tom), landing on a crash.
+  melody(
+    &mut n,
+    8.0,
+    0.25,
+    HIT,
+    100,
+    &[50, 50, 48, 48, 47, 47, 43, 41],
+  );
+  chord(&mut n, 10.0, HIT, 115, &[CRASH, KICK]);
+
+  // Every GM percussion key, one per beat, so each sound can ring out.
+  let keys: Vec<u8> = GM_DRUM_KEYS.collect();
+  melody(&mut n, 12.0, 1.0, HIT, 100, &keys);
+  (120, n)
+}
+
 /// Build the demo phrase for `program` as a Standard MIDI File and write it.
 pub fn write_demo_midi(program: u8, path: &std::path::Path) -> Result<()> {
   let (bpm, notes) = phrase(program);
+  write_midi(bpm, 0, Some(program), &notes, path)
+}
+
+/// Write the GM drum-kit demo (channel 10) as a Standard MIDI File.
+pub fn write_drum_demo_midi(path: &std::path::Path) -> Result<()> {
+  let (bpm, notes) = drum_phrase();
+  write_midi(bpm, DRUM_CHANNEL, None, &notes, path)
+}
+
+/// File name of the drum-kit demo. Numbered 128 so it sorts after the 128
+/// program demos; it is not a GM program.
+pub const DRUM_DEMO_FILENAME: &str = "128-drum-kit.mid";
+
+/// Tempo (BPM) and notes for auditioning one percussion sound: four isolated
+/// hits from soft to hard, each with room to decay, then a run of eight
+/// sixteenths to show how it retriggers.
+fn drum_sound_phrase(key: u8) -> (u32, Vec<Note>) {
+  const HIT: f64 = 0.1;
+  let mut n = Vec::new();
+  for (i, vel) in [40u8, 70, 100, 127].into_iter().enumerate() {
+    chord(&mut n, i as f64 * 2.0, HIT, vel, &[key]);
+  }
+  melody(&mut n, 8.0, 0.25, HIT, 100, &[key; 8]);
+  (90, n)
+}
+
+/// Write the demo of the single percussion sound on `key` (channel 10).
+pub fn write_drum_sound_demo_midi(
+  key: u8,
+  path: &std::path::Path,
+) -> Result<()> {
+  let (bpm, notes) = drum_sound_phrase(key);
+  write_midi(bpm, DRUM_CHANNEL, None, &notes, path)
+}
+
+/// Slugged file name for a percussion sound's demo, e.g.
+/// `038-acoustic-snare.mid`. `key` must be in `DRUM_KEYS`.
+pub fn drum_sound_demo_filename(key: u8) -> String {
+  let name = gm_drum_name(key).expect("key outside the GM2 percussion map");
+  format!("{key:03}-{}.mid", slug(name))
+}
+
+fn write_midi(
+  bpm: u32,
+  channel: u8,
+  program: Option<u8>,
+  notes: &[Note],
+  path: &std::path::Path,
+) -> Result<()> {
   let us_per_quarter = (60_000_000.0 / bpm as f64).round() as u32;
-  let ch = u4::from(0);
+  let ch = u4::from(channel);
 
   // Collect absolute-tick events, then convert to delta-time track events.
   // Sort key second component orders simultaneous events: setup (0) before
   // note-offs (1) before note-ons (2) before end-of-track (3).
-  let mut evs: Vec<(u64, u8, TrackEventKind)> = vec![
-    (
-      0,
-      0,
-      TrackEventKind::Meta(MetaMessage::Tempo(u24::from(us_per_quarter))),
-    ),
-    (
+  let mut evs: Vec<(u64, u8, TrackEventKind)> = vec![(
+    0,
+    0,
+    TrackEventKind::Meta(MetaMessage::Tempo(u24::from(us_per_quarter))),
+  )];
+  if let Some(program) = program {
+    evs.push((
       0,
       0,
       TrackEventKind::Midi {
@@ -303,10 +408,10 @@ pub fn write_demo_midi(program: u8, path: &std::path::Path) -> Result<()> {
           program: u7::from(program),
         },
       },
-    ),
-  ];
+    ));
+  }
 
-  for note in &notes {
+  for note in notes {
     let on = (note.start * TPQ as f64).round() as u64;
     let off = ((note.start + note.dur) * TPQ as f64).round() as u64;
     evs.push((
@@ -361,7 +466,12 @@ pub fn write_demo_midi(program: u8, path: &std::path::Path) -> Result<()> {
 
 /// Slugged file name for a program's demo, e.g. `006-harpsichord.mid`.
 pub fn demo_filename(program: u8) -> String {
-  let slug = gm_program_name(program)
+  format!("{program:03}-{}.mid", slug(gm_program_name(program)))
+}
+
+/// Lower-case, hyphen-separated ASCII slug of `name`.
+fn slug(name: &str) -> String {
+  name
     .chars()
     .map(|c| {
       if c.is_ascii_alphanumeric() {
@@ -373,8 +483,7 @@ pub fn demo_filename(program: u8) -> String {
     .collect::<String>()
     .split_whitespace()
     .collect::<Vec<_>>()
-    .join("-");
-  format!("{program:03}-{slug}.mid")
+    .join("-")
 }
 
 #[cfg(test)]
@@ -418,5 +527,48 @@ mod tests {
     assert!(info.duration > 0.0);
     assert!(info.note_count > 0);
     assert_eq!(info.channels[0].program, 40);
+  }
+
+  #[test]
+  fn drum_demo_plays_every_gm_percussion_key_on_channel_10() {
+    let (bpm, notes) = drum_phrase();
+    assert!(bpm > 0);
+    for key in GM_DRUM_KEYS {
+      assert!(
+        notes.iter().any(|n| n.key == key),
+        "drum demo never plays key {key}"
+      );
+    }
+
+    let dir = std::env::temp_dir().join("rumpl-demo-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(DRUM_DEMO_FILENAME);
+    write_drum_demo_midi(&path).unwrap();
+
+    let info = midi::info(&path).unwrap();
+    assert_eq!(info.channels.len(), 1);
+    assert!(info.channels[0].is_drums);
+    assert_eq!(info.channels[0].note_count, notes.len());
+  }
+
+  #[test]
+  fn every_drum_sound_has_a_demo_on_channel_10() {
+    let dir = std::env::temp_dir().join("rumpl-demo-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut names = std::collections::HashSet::new();
+    for key in crate::synth::drums::DRUM_KEYS {
+      let name = drum_sound_demo_filename(key);
+      assert!(!name.contains(' '));
+      assert!(names.insert(name.clone()), "duplicate filename {name}");
+
+      let path = dir.join(&name);
+      write_drum_sound_demo_midi(key, &path).unwrap();
+      let info = midi::info(&path).unwrap();
+      assert_eq!(info.channels.len(), 1);
+      assert!(info.channels[0].is_drums);
+      assert!(info.note_count > 0);
+    }
+    assert_eq!(drum_sound_demo_filename(38), "038-acoustic-snare.mid");
+    assert_eq!(drum_sound_demo_filename(42), "042-closed-hi-hat.mid");
   }
 }

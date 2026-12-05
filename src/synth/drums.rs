@@ -61,6 +61,80 @@ const fn group(mut p: DrumPatch, g: u8) -> DrumPatch {
   p
 }
 
+/// Keys of the GM2 percussion map (High Q … Open Surdo): GM's 35–81 plus the
+/// GS/GM2 additions 27–34 and 82–87. `drum_patch` has a dedicated sound for each.
+pub const DRUM_KEYS: std::ops::RangeInclusive<u8> = 27..=87;
+
+/// GM2 name of the percussion sound on `key`, if it is in `DRUM_KEYS`.
+pub fn gm_drum_name(key: u8) -> Option<&'static str> {
+  const NAMES: [&str; 61] = [
+    "High Q",
+    "Slap",
+    "Scratch Push",
+    "Scratch Pull",
+    "Sticks",
+    "Square Click",
+    "Metronome Click",
+    "Metronome Bell",
+    "Acoustic Bass Drum",
+    "Bass Drum 1",
+    "Side Stick",
+    "Acoustic Snare",
+    "Hand Clap",
+    "Electric Snare",
+    "Low Floor Tom",
+    "Closed Hi-Hat",
+    "High Floor Tom",
+    "Pedal Hi-Hat",
+    "Low Tom",
+    "Open Hi-Hat",
+    "Low-Mid Tom",
+    "Hi-Mid Tom",
+    "Crash Cymbal 1",
+    "High Tom",
+    "Ride Cymbal 1",
+    "Chinese Cymbal",
+    "Ride Bell",
+    "Tambourine",
+    "Splash Cymbal",
+    "Cowbell",
+    "Crash Cymbal 2",
+    "Vibraslap",
+    "Ride Cymbal 2",
+    "Hi Bongo",
+    "Low Bongo",
+    "Mute Hi Conga",
+    "Open Hi Conga",
+    "Low Conga",
+    "High Timbale",
+    "Low Timbale",
+    "High Agogo",
+    "Low Agogo",
+    "Cabasa",
+    "Maracas",
+    "Short Whistle",
+    "Long Whistle",
+    "Short Guiro",
+    "Long Guiro",
+    "Claves",
+    "Hi Wood Block",
+    "Low Wood Block",
+    "Mute Cuica",
+    "Open Cuica",
+    "Mute Triangle",
+    "Open Triangle",
+    "Shaker",
+    "Jingle Bell",
+    "Belltree",
+    "Castanets",
+    "Mute Surdo",
+    "Open Surdo",
+  ];
+  DRUM_KEYS
+    .contains(&key)
+    .then(|| NAMES[(key - DRUM_KEYS.start()) as usize])
+}
+
 pub fn drum_patch(note: u8) -> DrumPatch {
   use FilterMode::*;
   use Wave::*;

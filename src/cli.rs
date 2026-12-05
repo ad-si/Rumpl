@@ -35,10 +35,13 @@ pub enum Cmd {
   },
   /// List all available General MIDI instruments.
   Instruments,
-  /// Write an idiomatic demo phrase for a single GM program to a MIDI file.
+  /// Write an idiomatic demo phrase for a single GM program, or the GM drum
+  /// kit, to a MIDI file.
   Demo {
-    /// GM program number (0..127)
-    program: u8,
+    /// GM program number (0..127), `drums` for the channel-10 drum kit, or
+    /// `drum:<key>` (27..87) for a single percussion sound
+    #[arg(value_parser = parse_demo_target)]
+    program: DemoTarget,
     /// Output .mid file, or a directory to name the file automatically
     out: PathBuf,
   },
@@ -61,4 +64,34 @@ pub enum Cmd {
     #[arg(long, hide = true)]
     soundfont: Option<PathBuf>,
   },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DemoTarget {
+  Program(u8),
+  Drums,
+  DrumSound(u8),
+}
+
+fn parse_demo_target(s: &str) -> Result<DemoTarget, String> {
+  if s.eq_ignore_ascii_case("drums") {
+    return Ok(DemoTarget::Drums);
+  }
+  if let Some(key) = s.strip_prefix("drum:") {
+    let keys = rumpl::synth::drums::DRUM_KEYS;
+    return match key.parse::<u8>() {
+      Ok(k) if keys.contains(&k) => Ok(DemoTarget::DrumSound(k)),
+      _ => Err(format!(
+        "expected a percussion key ({}..{}) after `drum:`, got `{key}`",
+        keys.start(),
+        keys.end()
+      )),
+    };
+  }
+  match s.parse::<u8>() {
+    Ok(p) if p < 128 => Ok(DemoTarget::Program(p)),
+    _ => Err(format!(
+      "expected a GM program number (0..127), `drums` or `drum:<key>`, got `{s}`"
+    )),
+  }
 }
