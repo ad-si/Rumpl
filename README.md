@@ -75,7 +75,7 @@ into the middle of a song sounds the same as playing up to it.
 Disable the default features to skip the CLI dependencies:
 
 ```toml
-rumpl = { version = "0.3", default-features = false, features = ["play"] }
+rumpl = { version = "0.4", default-features = false, features = ["play"] }
 ```
 
 ```rust
