@@ -90,7 +90,8 @@ pub struct FileInfo {
   pub ppq: Option<u16>,
   /// Total length in seconds.
   pub duration: f64,
-  /// Distinct tempos in BPM, in order of first appearance.
+  /// Distinct tempos in BPM, in order of first appearance (empty for
+  /// SMPTE-timed files, which ignore Set-Tempo).
   pub tempos_bpm: Vec<f64>,
   /// Total note-on events (velocity > 0) across all channels.
   pub note_count: usize,
@@ -108,39 +109,33 @@ pub fn analyze(bytes: &[u8]) -> Result<FileInfo> {
   let smf = Smf::parse(bytes).map_err(|e| anyhow!("parse MIDI: {e}"))?;
   let seq = parse(bytes)?;
 
-  let (format, ppq) = match smf.header.timing {
-    Timing::Metrical(t) => {
-      let fmt = match smf.header.format {
-        midly::Format::SingleTrack => 0,
-        midly::Format::Parallel => 1,
-        midly::Format::Sequential => 2,
-      };
-      (fmt, Some(t.as_int()))
-    }
-    Timing::Timecode(..) => {
-      let fmt = match smf.header.format {
-        midly::Format::SingleTrack => 0,
-        midly::Format::Parallel => 1,
-        midly::Format::Sequential => 2,
-      };
-      (fmt, None)
-    }
+  let format = match smf.header.format {
+    midly::Format::SingleTrack => 0,
+    midly::Format::Parallel => 1,
+    midly::Format::Sequential => 2,
+  };
+  let ppq = match smf.header.timing {
+    Timing::Metrical(t) => Some(t.as_int()),
+    Timing::Timecode(..) => None,
   };
 
-  // Distinct tempos in order of first appearance across the merged timeline.
+  // Distinct tempos in order of first appearance. SMPTE-timed files have
+  // none: their ticks are absolute time and Set-Tempo is ignored.
   let mut tempos_bpm: Vec<f64> = Vec::new();
-  for track in smf.tracks.iter() {
-    for ev in track.iter() {
-      if let TrackEventKind::Meta(MetaMessage::Tempo(uspq)) = ev.kind {
-        let bpm = 60_000_000.0 / uspq.as_int() as f64;
-        if !tempos_bpm.iter().any(|&b| (b - bpm).abs() < 1e-3) {
-          tempos_bpm.push(bpm);
+  if ppq.is_some() {
+    for track in smf.tracks.iter() {
+      for ev in track.iter() {
+        if let TrackEventKind::Meta(MetaMessage::Tempo(uspq)) = ev.kind {
+          let bpm = 60_000_000.0 / uspq.as_int() as f64;
+          if !tempos_bpm.iter().any(|&b| (b - bpm).abs() < 1e-3) {
+            tempos_bpm.push(bpm);
+          }
         }
       }
     }
-  }
-  if tempos_bpm.is_empty() {
-    tempos_bpm.push(120.0);
+    if tempos_bpm.is_empty() {
+      tempos_bpm.push(120.0);
+    }
   }
 
   // Per-channel program and note tallies from the merged event stream.
@@ -213,23 +208,55 @@ fn push_sysex(
   }
 }
 
+/// Absolute tick at which each track starts. In Format 0/1 every track starts
+/// at 0 and they play together; in Format 2 each track is an independent
+/// pattern that starts where the previous one ends.
+fn track_offsets(smf: &Smf) -> Vec<u32> {
+  let sequential = matches!(smf.header.format, midly::Format::Sequential);
+  let mut start = 0u32;
+  smf
+    .tracks
+    .iter()
+    .map(|track| {
+      let offset = start;
+      if sequential {
+        let len = track
+          .iter()
+          .fold(0u32, |t, ev| t.saturating_add(ev.delta.as_int()));
+        start = start.saturating_add(len);
+      }
+      offset
+    })
+    .collect()
+}
+
 pub fn parse(bytes: &[u8]) -> Result<Sequence> {
   let smf = Smf::parse(bytes).map_err(|e| anyhow!("parse MIDI: {e}"))?;
+  let offsets = track_offsets(&smf);
+  let sequential = matches!(smf.header.format, midly::Format::Sequential);
 
-  // Build a tempo map: list of (tick, microseconds-per-quarter) pairs sorted by tick.
-  // Format 0/1: tempo events share a single tick timeline across all tracks.
+  // Build a tempo map: list of (tick, microseconds-per-quarter) pairs sorted
+  // by tick, on the merged timeline.
   let mut tempo_changes: Vec<(u32, u32)> = Vec::new();
-  for track in smf.tracks.iter() {
-    let mut tick: u32 = 0;
-    for ev in track.iter() {
-      tick = tick.saturating_add(ev.delta.as_int());
-      if let TrackEventKind::Meta(MetaMessage::Tempo(uspq)) = ev.kind {
-        tempo_changes.push((tick, uspq.as_int()));
+  // SMPTE-timed files count ticks in absolute time; Set-Tempo has no effect.
+  if let Timing::Metrical(_) = smf.header.timing {
+    for (track, &offset) in smf.tracks.iter().zip(&offsets) {
+      // A Format-2 pattern starts at the default tempo unless it sets its own.
+      if sequential {
+        tempo_changes.push((offset, 500_000));
+      }
+      let mut tick = offset;
+      for ev in track.iter() {
+        tick = tick.saturating_add(ev.delta.as_int());
+        if let TrackEventKind::Meta(MetaMessage::Tempo(uspq)) = ev.kind {
+          tempo_changes.push((tick, uspq.as_int()));
+        }
       }
     }
   }
+  // Stable sort, then keep the *last* tempo at each tick (later events
+  // override earlier ones).
   tempo_changes.sort_by_key(|&(t, _)| t);
-  // Keep the *last* tempo at each tick (later events override earlier ones).
   tempo_changes.reverse();
   tempo_changes.dedup_by_key(|&mut (t, _)| t);
   tempo_changes.reverse();
@@ -239,16 +266,13 @@ pub fn parse(bytes: &[u8]) -> Result<Sequence> {
   }
 
   let ticks_per_q = match smf.header.timing {
-    Timing::Metrical(t) => t.as_int() as u32,
+    Timing::Metrical(t) => (t.as_int() as f64).max(1.0),
     Timing::Timecode(fps, sub) => {
-      // Convert SMPTE to a quasi-PPQ: ticks per second × seconds per quarter.
-      // We render through the same code path: pretend 120 BPM → 0.5 s/quarter.
-      let tps = (fps.as_f32() * sub as f32) as u32;
-      // Tempo of 500_000 µs/q means 0.5 s/q, so ticks_per_q = 0.5 * tps.
-      (tps as f32 * 0.5).round() as u32
+      // The tempo map is a constant 120 BPM (0.5 s per quarter), so a
+      // quarter is half a second's worth of ticks.
+      (fps.as_f32() as f64 * sub as f64 * 0.5).max(0.5)
     }
-  }
-  .max(1);
+  };
 
   let tick_to_seconds = |tick: u32| -> f64 {
     // Sum durations across tempo segments before `tick`.
@@ -260,19 +284,18 @@ pub fn parse(bytes: &[u8]) -> Result<Sequence> {
         break;
       }
       let span = t - last_tick;
-      secs +=
-        span as f64 * last_uspq as f64 / (ticks_per_q as f64 * 1_000_000.0);
+      secs += span as f64 * last_uspq as f64 / (ticks_per_q * 1_000_000.0);
       last_tick = t;
       last_uspq = uspq;
     }
     let span = tick.saturating_sub(last_tick);
-    secs + span as f64 * last_uspq as f64 / (ticks_per_q as f64 * 1_000_000.0)
+    secs + span as f64 * last_uspq as f64 / (ticks_per_q * 1_000_000.0)
   };
 
   // Second pass: merge all tracks' events into absolute-tick timed events.
   let mut events: Vec<(u32, Event)> = Vec::new();
-  for track in smf.tracks.iter() {
-    let mut tick: u32 = 0;
+  for (track, &offset) in smf.tracks.iter().zip(&offsets) {
+    let mut tick = offset;
     // A system-exclusive message split into an F0 packet and F7 (escape)
     // continuation packets, still waiting for its terminating 0xF7.
     let mut sysex: Option<Vec<u8>> = None;
@@ -451,6 +474,83 @@ mod tests {
     bytes.extend_from_slice(&(tr.len() as u32).to_be_bytes());
     bytes.extend(tr);
     bytes
+  }
+
+  /// File with the given header format and division word, one `MTrk` per
+  /// entry of raw track bytes (end-of-track appended to each).
+  fn smf_tracks(format: u16, division: u16, tracks: &[&[u8]]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"MThd");
+    bytes.extend_from_slice(&6u32.to_be_bytes());
+    bytes.extend_from_slice(&format.to_be_bytes());
+    bytes.extend_from_slice(&(tracks.len() as u16).to_be_bytes());
+    bytes.extend_from_slice(&division.to_be_bytes());
+    for track in tracks {
+      let mut tr = track.to_vec();
+      tr.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+      bytes.extend_from_slice(b"MTrk");
+      bytes.extend_from_slice(&(tr.len() as u32).to_be_bytes());
+      bytes.extend(tr);
+    }
+    bytes
+  }
+
+  fn note_on_times(seq: &Sequence) -> Vec<f64> {
+    seq
+      .events
+      .iter()
+      .filter(|e| matches!(e.event, Event::NoteOn { velocity: 1.., .. }))
+      .map(|e| e.time)
+      .collect()
+  }
+
+  #[test]
+  fn format_2_tracks_play_one_after_another() {
+    // Two one-quarter patterns at 480 PPQ: the first at 60 BPM (1 s), the
+    // second without a tempo, so at the default 120 BPM (0.5 s).
+    let first: &[u8] = &[
+      0x00, 0xFF, 0x51, 0x03, 0x0F, 0x42, 0x40, // tempo 1_000_000 µs/q
+      0x00, 0x90, 60, 100, //
+      0x83, 0x60, 0x80, 60, 0,
+    ];
+    let second: &[u8] = &[0x00, 0x90, 64, 100, 0x83, 0x60, 0x80, 64, 0];
+    let seq = parse(&smf_tracks(2, 480, &[first, second])).unwrap();
+    let ons = note_on_times(&seq);
+    assert_eq!(ons.len(), 2);
+    assert!(ons[0].abs() < 1e-9, "first pattern at {}", ons[0]);
+    assert!((ons[1] - 1.0).abs() < 1e-9, "second pattern at {}", ons[1]);
+    assert!(
+      (seq.duration - 1.5).abs() < 1e-9,
+      "duration {}",
+      seq.duration
+    );
+
+    // The same tracks as Format 1 play together, all at 60 BPM.
+    let seq = parse(&smf_tracks(1, 480, &[first, second])).unwrap();
+    assert_eq!(note_on_times(&seq), vec![0.0, 0.0]);
+    assert!((seq.duration - 1.0).abs() < 1e-9);
+  }
+
+  #[test]
+  fn smpte_timing_ignores_set_tempo() {
+    // 25 fps × 40 ticks per frame = 1000 ticks per second. A Set-Tempo of
+    // 60 BPM must not stretch it: 750 ticks are 0.75 s.
+    let division = (((-25i8) as u8 as u16) << 8) | 40;
+    let track: &[u8] = &[
+      0x00, 0xFF, 0x51, 0x03, 0x0F, 0x42, 0x40, //
+      0x00, 0x90, 60, 100, //
+      0x85, 0x6E, 0x80, 60, 0, // delta 750
+    ];
+    let bytes = smf_tracks(0, division, &[track]);
+    let seq = parse(&bytes).unwrap();
+    assert!(
+      (seq.duration - 0.75).abs() < 1e-9,
+      "duration {}",
+      seq.duration
+    );
+    let info = analyze(&bytes).unwrap();
+    assert_eq!(info.ppq, None);
+    assert!(info.tempos_bpm.is_empty());
   }
 
   #[test]

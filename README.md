@@ -59,8 +59,9 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
 
 ## How it works
 
-- `midly` parses the SMF; events are merged across tracks and stamped with
-  absolute sample indices via the tempo map.
+- `midly` parses the SMF; events are merged across tracks (format 2 tracks
+  are played one after another) and stamped with absolute times in seconds
+  via the tempo map.
 - A 64-voice synth maps each MIDI program to a static `Patch` (oscillator stack,
   ADSR, filter, LFO). Channel 10 uses a separate per-key drum patch table.
   Acoustic instruments are physical models instead: plucked strings

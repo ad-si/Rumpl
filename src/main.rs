@@ -110,14 +110,16 @@ fn print_info(file: &std::path::Path, info: &midi::FileInfo) {
   }
   println!("  length:   {mins}:{secs:05.2} ({:.2} s)", info.duration);
 
-  let tempos: Vec<String> =
-    info.tempos_bpm.iter().map(|b| format!("{b:.1}")).collect();
-  let label = if info.tempos_bpm.len() > 1 {
-    "tempos"
-  } else {
-    "tempo"
-  };
-  println!("  {label}:    {} BPM", tempos.join(", "));
+  if !info.tempos_bpm.is_empty() {
+    let tempos: Vec<String> =
+      info.tempos_bpm.iter().map(|b| format!("{b:.1}")).collect();
+    let label = if info.tempos_bpm.len() > 1 {
+      "tempos"
+    } else {
+      "tempo"
+    };
+    println!("  {label}:    {} BPM", tempos.join(", "));
+  }
   println!("  notes:    {}", info.note_count);
 
   println!("  voices:");
