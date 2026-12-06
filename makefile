@@ -30,13 +30,17 @@ instruments: build
 	@for key in $$(seq 27 87); do \
 		./target/release/rumpl demo drum:$$key examples/drums; \
 	done
+	@mkdir -p examples/kits
+	@for kit in 0 8 16 24 25 32 40 48 56; do \
+		./target/release/rumpl demo kit:$$kit examples/kits; \
+	done
 	@./target/release/rumpl demo features examples/features
 
 
 .PHONY: examples
 examples: build
 	@for mid in examples/instruments/*.mid examples/drums/*.mid \
-			examples/features/*.mid \
+			examples/kits/*.mid examples/features/*.mid \
 			examples/songs/*.mid examples/songs/*.kar examples/songs/*.rmi; do \
 		[ -e "$$mid" ] || continue; \
 		out="$${mid%.*}.opus"; wav="$${mid%.*}.wav"; \
@@ -69,7 +73,7 @@ examples-fluidsynth:
 	@[ -f "$(SOUNDFONT)" ] \
 		|| { echo "SOUNDFONT not set or missing; enter the Nix dev shell"; exit 1; }
 	@for mid in examples/instruments/*.mid examples/drums/*.mid \
-			examples/features/*.mid \
+			examples/kits/*.mid examples/features/*.mid \
 			examples/songs/*.mid examples/songs/*.kar; do \
 		[ -e "$$mid" ] || continue; \
 		out="$${mid%.*}.fluidsynth.opus"; wav="$${mid%.*}.fluidsynth.wav"; \

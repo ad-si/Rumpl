@@ -14,7 +14,7 @@ use midly::{
   TrackEventKind,
 };
 
-use crate::synth::drums::gm_drum_name;
+use crate::synth::drums::{DRUM_KEYS, KITS, gm_drum_name};
 use crate::synth::patches::gm_program_name;
 
 /// Ticks per quarter note for the generated files.
@@ -351,6 +351,69 @@ pub fn write_drum_demo_midi(path: &std::path::Path) -> Result<()> {
 /// program demos; it is not a GM program.
 pub const DRUM_DEMO_FILENAME: &str = "128-drum-kit.mid";
 
+/// GS / GM2 SFX kit and Orchestra kit programs.
+const SFX_KIT: u8 = 56;
+const ORCHESTRA_KIT: u8 = 48;
+
+/// Tempo (BPM) and notes for auditioning a drum kit (`kit` is a program
+/// from `KITS`): the kit demo's groove and fill, then every key of the GM2
+/// percussion map (27–87) one per beat. The Orchestra kit, whose timpani sit
+/// on 41–53 where a groove's toms and hi-hats would be, plays an orchestral
+/// pattern instead of the groove; the SFX kit only sweeps its sounds (39–84).
+fn kit_phrase(kit: u8) -> (u32, Vec<Note>) {
+  const HIT: f64 = 0.1;
+  let (bpm, mut n, start, keys) = match kit {
+    SFX_KIT => (120, Vec::new(), 0.0, 39..=84),
+    ORCHESTRA_KIT => {
+      let mut n = Vec::new();
+      // Bass drum and timpani, a snare roll, a cymbal clash over a timpani
+      // roll.
+      for b in 0..4 {
+        let t = b as f64;
+        chord(&mut n, t, HIT, 100, &[if b % 2 == 0 { 41 } else { 48 }]);
+        if b % 2 == 0 {
+          chord(&mut n, t, HIT, 100, &[36]);
+        }
+      }
+      for i in 0..16 {
+        chord(&mut n, 4.0 + i as f64 * 0.25, HIT, 50 + i * 4, &[38]);
+      }
+      chord(&mut n, 8.0, HIT, 115, &[57, 36]);
+      for i in 0..16 {
+        chord(&mut n, 8.0 + i as f64 * 0.125, HIT, 110 - i * 4, &[41]);
+      }
+      (120, n, 12.0, DRUM_KEYS)
+    }
+    _ => {
+      let (bpm, mut n) = drum_phrase();
+      // Keep the groove and fill; the sweep below covers every key.
+      n.retain(|note| note.start < 12.0);
+      (bpm, n, 12.0, DRUM_KEYS)
+    }
+  };
+  let keys: Vec<u8> = keys.collect();
+  melody(&mut n, start, 1.0, HIT, 100, &keys);
+  (bpm, n)
+}
+
+/// Write the demo of the drum kit selected by `kit` (a program from `KITS`)
+/// on channel 10.
+pub fn write_kit_demo_midi(kit: u8, path: &std::path::Path) -> Result<()> {
+  let (bpm, notes) = kit_phrase(kit);
+  write_midi(bpm, DRUM_CHANNEL, Some(kit), &notes, path)
+}
+
+/// File name of a kit's demo, e.g. `025-tr-808.mid`. `kit` must be in
+/// `KITS`.
+pub fn kit_demo_filename(kit: u8) -> String {
+  let name = KITS
+    .iter()
+    .find(|k| k.0 == kit)
+    .expect("not a drum kit program")
+    .1;
+  format!("{kit:03}-{}.mid", slug(name))
+}
+
 /// Tempo (BPM) and notes for auditioning one percussion sound: four isolated
 /// hits from soft to hard, each with room to decay, then a run of eight
 /// sixteenths to show how it retriggers.
@@ -549,6 +612,31 @@ mod tests {
     assert_eq!(info.channels.len(), 1);
     assert!(info.channels[0].is_drums);
     assert_eq!(info.channels[0].note_count, notes.len());
+  }
+
+  #[test]
+  fn every_kit_has_a_demo_selecting_it() {
+    let dir = std::env::temp_dir().join("rumpl-demo-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (kit, _) in KITS {
+      let name = kit_demo_filename(kit);
+      assert!(!name.contains(' '), "{name}");
+      let path = dir.join(&name);
+      write_kit_demo_midi(kit, &path).unwrap();
+      let seq = midi::load(&path).unwrap();
+      assert!(seq.events.iter().any(|e| matches!(
+        e.event,
+        midi::Event::Program { channel: 9, program } if program == kit
+      )));
+      // Every key the kit has a sound on gets played.
+      let (_, notes) = kit_phrase(kit);
+      for key in DRUM_KEYS {
+        if crate::synth::drums::kit_patch(kit, key).is_some() {
+          assert!(notes.iter().any(|n| n.key == key), "{name}: key {key}");
+        }
+      }
+    }
+    assert_eq!(kit_demo_filename(25), "025-tr-808.mid");
   }
 
   #[test]

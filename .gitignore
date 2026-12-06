@@ -4,6 +4,7 @@
 # MIDIs (`make instruments`) and their compressed Opus renders (`make examples`)
 # are tracked; the intermediate WAVs are not.
 /examples/*
+!/examples/readme.md
 !/examples/instruments/
 /examples/instruments/*
 !/examples/instruments/*.mid
@@ -12,6 +13,10 @@
 /examples/drums/*
 !/examples/drums/*.mid
 !/examples/drums/*.opus
+!/examples/kits/
+/examples/kits/*
+!/examples/kits/*.mid
+!/examples/kits/*.opus
 !/examples/features/
 /examples/features/*
 !/examples/features/*.mid
@@ -19,9 +24,11 @@
 # FluidSynth comparison renders (`make examples-fluidsynth`) stay local.
 /examples/instruments/*.fluidsynth.opus
 /examples/drums/*.fluidsynth.opus
+/examples/kits/*.fluidsynth.opus
 /examples/features/*.fluidsynth.opus
 !/examples/instruments/readme.md
 !/examples/drums/readme.md
+!/examples/kits/readme.md
 !/examples/features/readme.md
 /target
 Cargo.lock.bak

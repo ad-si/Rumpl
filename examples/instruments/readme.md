@@ -11,7 +11,8 @@ family, so the program (timbre) is what differs from file to file.
 program demo reaches: two bars of a rock groove, a tom fill into a crash,
 then every GM percussion key (35–81) in turn, one per beat. It is numbered 128
 only so it sorts after the program demos. Each percussion sound also has its
-own demo in [`../drums/`](../drums/readme.md).
+own demo in [`../drums/`](../drums/readme.md), and each drum kit in
+[`../kits/`](../kits/readme.md).
 
 Both the `.mid` source and a compressed `.opus` render of each demo are tracked.
 Opus is used because it is a royalty-free open standard (libopus is BSD) and

@@ -51,6 +51,15 @@ fn main() -> Result<()> {
         demo::write_drum_demo_midi(&out)?;
         eprintln!("wrote demo of the drum kit → {}", out.display());
       }
+      cli::DemoTarget::Kit(kit) => {
+        let out = if out.is_dir() {
+          out.join(demo::kit_demo_filename(kit))
+        } else {
+          out
+        };
+        demo::write_kit_demo_midi(kit, &out)?;
+        eprintln!("wrote demo of drum kit {kit} → {}", out.display());
+      }
       cli::DemoTarget::Features => {
         for path in features::write_all(&out)? {
           eprintln!("wrote {}", path.display());

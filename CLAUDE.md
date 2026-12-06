@@ -64,7 +64,7 @@ The pipeline is a strict three-stage pull: parse → sequence → synth → outp
 - `play.rs`: producer thread renders into a `ringbuf` `HeapRb<f32>` (~185 ms at 44.1 kHz); `cpal` audio callback drains it. Block size 256 frames. Handles f32/i16/u16 device formats and downmixes/fans-out to non-stereo devices. Uses an `AtomicBool` stop flag for shutdown coordination.
 
 ### Demos
-- `demo.rs` writes the per-program and per-drum demo MIDIs (`examples/instruments/`, `examples/drums/`).
+- `demo.rs` writes the per-program, per-drum and per-kit demo MIDIs (`examples/instruments/`, `examples/drums/`, `examples/kits/`; `rumpl demo kit:<program>`).
 - `features.rs` writes one demo MIDI per MIDI feature (`rumpl demo features <dir>` → `examples/features/`): a small builder (`Demo`: notes, CC/bend/pressure ramps, RPN/NRPN, GS SysEx with checksum) and the `FEATURES` table of name, description and builder. Each demo plays the feature off then on, or swept. `examples/features/readme.md` lists every file (a test enforces it); keep its descriptions in sync with the table. Their Opus renders are stereo.
 
 ## Adding or tweaking sounds
