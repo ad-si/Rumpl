@@ -18,6 +18,8 @@
 //!   and position. Only available with the `play` feature, which uses
 //!   [cpal](https://crates.io/crates/cpal) and on Linux needs the ALSA
 //!   development headers (`libasound2-dev`).
+//! - `output::listen::Listener` — play the synth live from a MIDI input
+//!   port. Needs the `live` feature ([midir](https://crates.io/crates/midir)).
 //! - [`sequencer::Sequencer`] and [`synth::Synth`] — drive the synth
 //!   yourself, block by block, with seek and loop.
 //!

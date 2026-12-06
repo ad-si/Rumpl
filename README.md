@@ -26,6 +26,7 @@ rumpl play   file.mid --start 1:30 --loop
 rumpl render file.mid               # render to file.wav alongside the input
 rumpl render file.mid out.wav       # offline render to 44.1 kHz / 16-bit stereo WAV
 rumpl render file.mid - | sox -t wav - out.flac   # render to stdout
+rumpl listen                        # play the synth from a MIDI input port
 rumpl info   file.mid               # format, length, tempos and voices
 rumpl instruments                   # list the 128 GM programs
 rumpl demo   <target> <out>         # write a demo MIDI file (see `rumpl demo --help`)
@@ -59,6 +60,14 @@ into the middle of a song sounds the same as playing up to it.
   (deterministic, so renders stay reproducible); this turns it off
 - An output path of `-` writes the WAV to stdout
 
+`listen`:
+
+- `--list`, `-l` — list the MIDI input ports
+- `--port <index|name>`, `-p` — the port to use (default: the first one;
+  a virtual `rumpl` port if there is none)
+- `--virtual` — create a virtual input port named `rumpl` (macOS, Linux)
+- `--buffer <frames>` — audio buffer size (default `256`, ≈ 6 ms)
+
 
 ## Library
 
@@ -84,6 +93,7 @@ or `render_to_path` / `render_to_writer` with `RenderOptions`
 
 `play` needs the `play` feature, which uses `cpal`
 (on Linux this requires the ALSA headers, e.g. `libasound2-dev`).
+Live MIDI input (`output::listen`) needs the `live` feature (`midir`).
 Rendering is always available.
 See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
 
@@ -104,8 +114,8 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
   network, RT60 ≈ 1.9 s). The send level is MIDI CC91 (default 40, as in
   GM2/GS); a file can set CC91 to 0 for a dry channel.
 - A chorus send bus (CC93, default 0) sits next to the reverb.
-- Output goes to `cpal` for `play`, or a streaming WAV writer for
-  `render`.
+- Output goes to `cpal` for `play` and `listen`, or a streaming WAV writer
+  for `render`.
 
 
 ## MIDI support

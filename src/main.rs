@@ -35,6 +35,44 @@ fn main() -> Result<()> {
       };
       ui::run(output::play::Player::start(seq, opts)?, quiet)?;
     }
+    #[cfg(feature = "live")]
+    cli::Cmd::Listen {
+      port,
+      virtual_port,
+      list,
+      gain,
+      buffer,
+    } => {
+      use output::listen::{ListenOptions, Listener, Source, input_ports};
+      if list {
+        let ports = input_ports()?;
+        if ports.is_empty() {
+          eprintln!("no MIDI input ports");
+        }
+        for (i, name) in ports.iter().enumerate() {
+          println!("{i:>3}  {name}");
+        }
+        return Ok(());
+      }
+      let source = match (port, virtual_port) {
+        (Some(p), _) => Source::Port(p),
+        (None, true) => Source::Virtual,
+        (None, false) => Source::Auto,
+      };
+      let listener = Listener::start(&ListenOptions {
+        source,
+        gain,
+        buffer_frames: Some(buffer),
+      })?;
+      eprintln!(
+        "listening on {} at {} Hz — Ctrl-C to quit",
+        listener.port(),
+        listener.sample_rate()
+      );
+      loop {
+        std::thread::park();
+      }
+    }
     cli::Cmd::Info { file } => {
       let info = midi::info(&file)?;
       print_info(&file, &info);

@@ -86,6 +86,28 @@ pub enum Cmd {
     #[arg(long, hide = true)]
     soundfont: Option<PathBuf>,
   },
+  /// Play the synth live from a MIDI input port.
+  #[cfg(feature = "live")]
+  Listen {
+    /// Input port: an index or part of a name (see `--list`). Defaults to
+    /// the first port, or a virtual port `rumpl` if there is none.
+    #[arg(long, short, conflicts_with = "virtual_port")]
+    port: Option<String>,
+    /// Create a virtual MIDI input port `rumpl` for other programs to
+    /// connect to (not on Windows)
+    #[arg(long = "virtual")]
+    virtual_port: bool,
+    /// List the MIDI input ports and exit
+    #[arg(long, short)]
+    list: bool,
+    /// Master gain (0..1)
+    #[arg(long, default_value_t = 0.8)]
+    gain: f32,
+    /// Audio buffer size in frames (lower = less latency, more risk of
+    /// dropouts); clamped to what the device supports
+    #[arg(long, default_value_t = 256)]
+    buffer: u32,
+  },
 }
 
 /// Sample format of rendered WAV files.

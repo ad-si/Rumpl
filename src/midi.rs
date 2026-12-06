@@ -191,6 +191,66 @@ pub fn analyze(bytes: &[u8]) -> Result<FileInfo> {
   })
 }
 
+/// Convert a channel message to an [`Event`].
+fn channel_event(ch: u8, message: MidiMessage) -> Event {
+  match message {
+    MidiMessage::NoteOn { key, vel } => Event::NoteOn {
+      channel: ch,
+      note: key.as_int(),
+      velocity: vel.as_int(),
+    },
+    MidiMessage::NoteOff { key, vel } => Event::NoteOff {
+      channel: ch,
+      note: key.as_int(),
+      // Many files send 0 as "no release velocity"; the spec's default is
+      // 64.
+      velocity: match vel.as_int() {
+        0 => 64,
+        v => v,
+      },
+    },
+    MidiMessage::ChannelAftertouch { vel } => Event::ChannelPressure {
+      channel: ch,
+      value: vel.as_int(),
+    },
+    MidiMessage::Aftertouch { key, vel } => Event::PolyPressure {
+      channel: ch,
+      note: key.as_int(),
+      value: vel.as_int(),
+    },
+    MidiMessage::Controller { controller, value } => Event::Cc {
+      channel: ch,
+      cc: controller.as_int(),
+      value: value.as_int(),
+    },
+    MidiMessage::ProgramChange { program } => Event::Program {
+      channel: ch,
+      program: program.as_int(),
+    },
+    MidiMessage::PitchBend { bend } => Event::PitchBend {
+      channel: ch,
+      bend: (bend.0.as_int() as i32 - 8192) as f32 / 8192.0,
+    },
+  }
+}
+
+/// Parse one complete MIDI message as sent over a live connection (a
+/// channel message, or a SysEx message from 0xF0 to 0xF7). System common
+/// and real-time messages yield `None`.
+pub fn parse_live(bytes: &[u8]) -> Option<Event> {
+  use midly::live::{LiveEvent, SystemCommon};
+  match LiveEvent::parse(bytes).ok()? {
+    LiveEvent::Midi { channel, message } => {
+      Some(channel_event(channel.as_int(), message))
+    }
+    LiveEvent::Common(SystemCommon::SysEx(data)) => {
+      let data: Vec<u8> = data.iter().map(|b| b.as_int()).collect();
+      Some(Event::SysEx(data))
+    }
+    _ => None,
+  }
+}
+
 /// Append a SysEx packet to `buf`; emit the message once it is terminated by
 /// 0xF7, otherwise return it to wait for continuation packets.
 fn push_sysex(
@@ -317,71 +377,7 @@ pub fn parse(bytes: &[u8]) -> Result<Sequence> {
           }
         }
         TrackEventKind::Midi { channel, message } => {
-          let ch = channel.as_int();
-          match message {
-            MidiMessage::NoteOn { key, vel } => events.push((
-              tick,
-              Event::NoteOn {
-                channel: ch,
-                note: key.as_int(),
-                velocity: vel.as_int(),
-              },
-            )),
-            MidiMessage::NoteOff { key, vel } => events.push((
-              tick,
-              Event::NoteOff {
-                channel: ch,
-                note: key.as_int(),
-                // Many files send 0 as "no release velocity"; the spec's
-                // default is 64.
-                velocity: match vel.as_int() {
-                  0 => 64,
-                  v => v,
-                },
-              },
-            )),
-            MidiMessage::ChannelAftertouch { vel } => events.push((
-              tick,
-              Event::ChannelPressure {
-                channel: ch,
-                value: vel.as_int(),
-              },
-            )),
-            MidiMessage::Aftertouch { key, vel } => events.push((
-              tick,
-              Event::PolyPressure {
-                channel: ch,
-                note: key.as_int(),
-                value: vel.as_int(),
-              },
-            )),
-            MidiMessage::Controller { controller, value } => events.push((
-              tick,
-              Event::Cc {
-                channel: ch,
-                cc: controller.as_int(),
-                value: value.as_int(),
-              },
-            )),
-            MidiMessage::ProgramChange { program } => events.push((
-              tick,
-              Event::Program {
-                channel: ch,
-                program: program.as_int(),
-              },
-            )),
-            MidiMessage::PitchBend { bend } => {
-              let raw = bend.0.as_int() as i32 - 8192;
-              let f = raw as f32 / 8192.0;
-              events.push((
-                tick,
-                Event::PitchBend {
-                  channel: ch,
-                  bend: f,
-                },
-              ));
-            }
-          }
+          events.push((tick, channel_event(channel.as_int(), message)));
         }
         TrackEventKind::Meta(MetaMessage::EndOfTrack) => {
           events.push((tick, Event::EndOfTrack));
