@@ -78,7 +78,11 @@ fn apply(synth: &mut Synth, ev: &Event) {
       note,
       velocity,
     } => synth.note_on(channel, note, velocity),
-    Event::NoteOff { channel, note } => synth.note_off(channel, note),
+    Event::NoteOff {
+      channel,
+      note,
+      velocity,
+    } => synth.note_off_velocity(channel, note, velocity),
     Event::Cc { channel, cc, value } => {
       synth.control_change(channel, cc, value)
     }
@@ -86,6 +90,15 @@ fn apply(synth: &mut Synth, ev: &Event) {
       synth.program_change(channel, program)
     }
     Event::PitchBend { channel, bend } => synth.pitch_bend(channel, bend),
+    Event::ChannelPressure { channel, value } => {
+      synth.channel_pressure(channel, value)
+    }
+    Event::PolyPressure {
+      channel,
+      note,
+      value,
+    } => synth.poly_pressure(channel, note, value),
+    Event::SysEx(ref data) => synth.sysex(data),
     Event::EndOfTrack => {}
   }
 }

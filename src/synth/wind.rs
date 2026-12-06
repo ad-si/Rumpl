@@ -121,6 +121,7 @@ pub struct Wind {
   /// Body resonances (`WindSpec::formants`).
   body: Vec<Biquad>,
   sr: f32,
+  excite: f32,
 }
 
 /// Reed opening as a reflection coefficient (STK reed table): stiffer reeds
@@ -216,6 +217,7 @@ impl Wind {
         )
         .collect(),
       sr,
+      excite: 1.0,
     }
   }
 
@@ -227,6 +229,20 @@ impl Wind {
     }
   }
 
+  /// Live controls, once per block: vibrato rate and depth multipliers and
+  /// the excitation multiplier (bow speed / breath / bellows pressure).
+  pub fn set_controls(&mut self, vib_rate: f32, vib_depth: f32, excite: f32) {
+    for b in &mut self.bores {
+      b.vib.set_scale(vib_rate, vib_depth);
+    }
+    self.excite = excite;
+  }
+
+  /// Scale the breath release time (release-time controllers).
+  pub fn scale_release(&mut self, k: f32) {
+    self.release *= k;
+  }
+
   pub fn is_silent(&self) -> bool {
     self.released && self.energy < SILENT && self.breath.value < 1e-3
   }
@@ -235,7 +251,7 @@ impl Wind {
   /// the extra vibrato depth from the mod wheel.
   #[inline]
   pub fn tick(&mut self, bend: f32, wheel: f32) -> f32 {
-    let p = self.breath.tick();
+    let p = self.breath.tick() * self.excite;
     let n = self.noise.tick();
     // Low-passed turbulence for the reeds; a one-pole at 1.5 kHz keeps about
     // a third of white noise's level, so scale it back up.

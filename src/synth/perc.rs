@@ -236,8 +236,33 @@ impl Perc {
   /// `velocity` is 0..1 after the synth's velocity curve; `seed` varies the
   /// random parts from hit to hit (the sample clock at note-on).
   pub fn new(spec: &PercSpec, velocity: f32, seed: u64, sr: f32) -> Self {
+    Self::new_tuned(spec, velocity, seed, sr, 1.0)
+  }
+
+  /// `new` with every frequency of the spec (modes, mallet corner, noise band
+  /// edges, particle resonators, tone and its formant) multiplied by `ratio`:
+  /// per-note drum tuning (GS/XG "drum instrument pitch coarse"). Decay
+  /// times are kept. `ratio` = 1 is exactly `new`.
+  pub fn new_tuned(
+    spec: &PercSpec,
+    velocity: f32,
+    seed: u64,
+    sr: f32,
+    ratio: f32,
+  ) -> Self {
+    let nyq = sr * 0.45;
+    // Scaled frequency, kept below `cap` (untouched at ratio 1, so `new`
+    // stays bit-identical).
+    let tune = |hz: f32, cap: f32| {
+      if ratio == 1.0 {
+        hz
+      } else {
+        (hz * ratio).min(cap)
+      }
+    };
+    let hardness = spec.hardness * ratio;
     let vel_ratio = (velocity.max(0.01) / MF_VELOCITY).sqrt();
-    let corner = spec.hardness * vel_ratio;
+    let corner = hardness * vel_ratio;
     let mut rng = (seed as u32 ^ (seed >> 32) as u32)
       .wrapping_mul(0x9E37_79B9)
       .max(1);
@@ -248,18 +273,21 @@ impl Perc {
       (rng >> 8) as f32 / 16_777_216.0
     };
 
-    let nyq = sr * 0.45;
     let (mut re, mut im, mut w0, mut r) = (vec![], vec![], vec![], vec![]);
     let mut pending = Vec::new();
-    for m in spec.modes.iter().filter(|m| m.hz < nyq) {
+    for m in spec.modes.iter() {
+      let hz = m.hz * ratio;
+      if hz >= nyq {
+        continue;
+      }
       // Mallet low-pass, normalised to mf.
-      let tilt = ((1.0 + (m.hz / spec.hardness).powi(2))
-        / (1.0 + (m.hz / corner).powi(2)))
+      let tilt = ((1.0 + (hz / hardness).powi(2))
+        / (1.0 + (hz / corner).powi(2)))
       .sqrt();
       let a = db(m.db + spec.modes_db) * tilt;
       // Low modes start in sine phase (a clean push); higher ones at a random
       // phase, as the stick excites them.
-      let ph = if m.hz < 300.0 {
+      let ph = if hz < 300.0 {
         0.0
       } else {
         std::f32::consts::TAU * next()
@@ -277,7 +305,7 @@ impl Perc {
         re.push(a * ph.cos());
         im.push(a * ph.sin());
       }
-      w0.push(std::f32::consts::TAU * m.hz / sr);
+      w0.push(std::f32::consts::TAU * hz / sr);
       r.push(t60_coef(m.t60, sr));
     }
     let n = re.len();
@@ -293,8 +321,8 @@ impl Perc {
           t += ns.spacing * (0.7 + 0.6 * next());
         }
         NoiseLayer {
-          hp: Biquad::highpass(ns.lo.max(10.0), 0.707, sr),
-          lp: Biquad::lowpass(ns.hi.min(nyq), 0.707, sr),
+          hp: Biquad::highpass(tune(ns.lo, nyq).max(10.0), 0.707, sr),
+          lp: Biquad::lowpass((ns.hi * ratio).min(nyq), 0.707, sr),
           amp: db(ns.db) * vel_ratio.powf(ns.vel * 2.0),
           starts,
           attack: 1.0 / (ns.attack.max(1e-4) * sr),
@@ -312,10 +340,14 @@ impl Perc {
       res: p
         .resonators
         .iter()
-        .map(|rz| (Biquad::bandpass(rz.hz, rz.q, sr), db(rz.db)))
+        .map(|rz| (Biquad::bandpass(tune(rz.hz, nyq), rz.q, sr), db(rz.db)))
         .collect(),
       hp: {
-        let lo = p.resonators.iter().map(|r| r.hz).fold(f32::MAX, f32::min);
+        let lo = p
+          .resonators
+          .iter()
+          .map(|r| tune(r.hz, nyq))
+          .fold(f32::MAX, f32::min);
         let hz = (lo * 0.5).clamp(20.0, sr * 0.4);
         [
           Biquad::highpass(hz, 0.54, sr),
@@ -336,13 +368,18 @@ impl Perc {
     });
 
     let tone = spec.tone.map(|t| ToneLayer {
-      spec: t,
+      spec: PercTone {
+        from: t.from * ratio,
+        to: t.to * ratio,
+        formant: tune(t.formant, nyq),
+        ..t
+      },
       phase: 0.0,
       wphase: 0.0,
       wtarget: 0.0,
       wvalue: 0.0,
       formant: (t.formant > 0.0)
-        .then(|| Biquad::bandpass(t.formant, t.formant_q, sr)),
+        .then(|| Biquad::bandpass(tune(t.formant, nyq), t.formant_q, sr)),
       amp: db(t.db),
     });
 

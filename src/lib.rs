@@ -35,6 +35,7 @@
 //! ```
 
 pub mod demo;
+pub mod features;
 pub mod midi;
 pub mod output;
 pub mod sequencer;

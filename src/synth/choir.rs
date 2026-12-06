@@ -251,6 +251,18 @@ impl Choir {
     }
   }
 
+  /// Live vibrato rate and depth multipliers, once per block.
+  pub fn set_controls(&mut self, vib_rate: f32, vib_depth: f32) {
+    for s in &mut self.singers {
+      s.vib.set_scale(vib_rate, vib_depth);
+    }
+  }
+
+  /// Scale the release time (release-time controllers).
+  pub fn scale_release(&mut self, k: f32) {
+    self.release *= k;
+  }
+
   pub fn is_silent(&self) -> bool {
     self.released && self.amp.value < SILENT
   }

@@ -1714,6 +1714,1666 @@ pub fn drum_patch(note: u8) -> DrumPatch {
   }
 }
 
+// ===========================================================================
+// Alternative drum kits (GS / GM2 drum sets), selected by Program Change on a
+// drum channel. Like Roland GS, a kit only replaces the keys where its
+// instruments differ from the Standard set; `kit_patch` falls through to
+// `drum_patch` for every other key (except SFX, whose keys are all its own).
+
+/// GS / GM2 drum-set program numbers that have a kit of their own, with
+/// their names. Other programs map to the nearest lower one (`kit_number`).
+pub const KITS: [(u8, &str); 9] = [
+  (0, "Standard"),
+  (8, "Room"),
+  (16, "Power"),
+  (24, "Electronic"),
+  (25, "TR-808"),
+  (32, "Jazz"),
+  (40, "Brush"),
+  (48, "Orchestra"),
+  (56, "SFX"),
+];
+
+/// The kit a drum-channel program selects: the nearest listed kit at or
+/// below `program` for 0–56 (e.g. 26–31 → TR-808), Standard for 57–127.
+pub fn kit_number(program: u8) -> u8 {
+  if program > 56 {
+    return 0;
+  }
+  KITS
+    .iter()
+    .rev()
+    .find(|k| k.0 <= program)
+    .map_or(0, |k| k.0)
+}
+
+/// The sound of `note` in the drum kit selected by `program` (see
+/// `kit_number`). `None`: the kit has no sound on that key (silence).
+pub fn kit_patch(program: u8, note: u8) -> Option<DrumPatch> {
+  let own = match kit_number(program) {
+    8 => room_kit(note),
+    16 => power_kit(note),
+    24 => electronic_kit(note),
+    25 => tr808_kit(note),
+    32 => jazz_drums(note),
+    40 => brush_kit(note),
+    48 => orchestra_kit(note),
+    56 => return sfx_kit(note),
+    _ => None,
+  };
+  Some(own.unwrap_or_else(|| drum_patch(note)))
+}
+
+/// Mode with a start delay, seconds.
+const fn md(hz: f32, db: f32, t60: f32, delay: f32) -> PercMode {
+  PercMode { hz, db, t60, delay }
+}
+
+/// `modes` with every ring time multiplied by `k`.
+const fn retime<const N: usize>(
+  mut modes: [PercMode; N],
+  k: f32,
+) -> [PercMode; N] {
+  let mut i = 0;
+  while i < N {
+    modes[i].t60 *= k;
+    i += 1;
+  }
+  modes
+}
+
+/// `modes` with every frequency multiplied by `ratio`.
+const fn retune<const N: usize>(
+  mut modes: [PercMode; N],
+  ratio: f32,
+) -> [PercMode; N] {
+  let mut i = 0;
+  while i < N {
+    modes[i].hz *= ratio;
+    i += 1;
+  }
+  modes
+}
+
+/// 20·log10(x) for x > 0, usable in `const` (float `log` isn't).
+const fn to_db(x: f32) -> f32 {
+  let bits = x.to_bits();
+  let e = ((bits >> 23) & 0xff) as i32 - 127;
+  let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+  // ln(m) for m in 1..2 via the atanh series.
+  let t = (m - 1.0) / (m + 1.0);
+  let t2 = t * t;
+  let ln_m = 2.0 * t * (1.0 + t2 * (1.0 / 3.0 + t2 * (0.2 + t2 / 7.0)));
+  20.0 * (e as f32 * std::f32::consts::LN_2 + ln_m) / std::f32::consts::LN_10
+}
+
+/// Number of odd harmonics of the square waves `osc` in `lo..hi` Hz.
+const fn square_count<const K: usize>(
+  osc: [f32; K],
+  lo: f32,
+  hi: f32,
+) -> usize {
+  let mut count = 0;
+  let mut k = 0;
+  while k < K {
+    let mut n = 1.0;
+    while osc[k] * n < hi {
+      if osc[k] * n >= lo {
+        count += 1;
+      }
+      n += 2.0;
+    }
+    k += 1;
+  }
+  count
+}
+
+/// The odd harmonics of the square waves `osc` in `lo..hi` Hz as modes at
+/// 1/n level: a bank of square oscillators behind a band-pass and a VCA
+/// (TR-808 hats, cymbal and cowbell). Ring time moves linearly from `t60_lo`
+/// at `lo` to `t60_hi` at `hi`.
+const fn square_partials<const K: usize, const N: usize>(
+  osc: [f32; K],
+  lo: f32,
+  hi: f32,
+  t60_lo: f32,
+  t60_hi: f32,
+) -> [PercMode; N] {
+  let mut out = [m(0.0, 0.0, 0.0); N];
+  let mut i = 0;
+  let mut k = 0;
+  while k < K {
+    let mut n = 1.0;
+    while osc[k] * n < hi {
+      let f = osc[k] * n;
+      if f >= lo {
+        let x = (f - lo) / (hi - lo);
+        out[i] = m(f, to_db(1.0 / n), t60_lo + (t60_hi - t60_lo) * x);
+        i += 1;
+      }
+      n += 2.0;
+    }
+    k += 1;
+  }
+  out
+}
+
+/// Equal-tempered frequency of a MIDI key (no `powf` in const).
+const fn key_hz(key: u8) -> f32 {
+  const SEMI: f32 = 1.059_463_1;
+  let mut f = 440.0;
+  let mut k = 69;
+  while k < key {
+    f *= SEMI;
+    k += 1;
+  }
+  while k > key {
+    f /= SEMI;
+    k -= 1;
+  }
+  f
+}
+
+const PARTICLES: Particles = Particles {
+  rate: 100.0,
+  regular: 0.0,
+  delay: 0.0,
+  attack: 0.0,
+  hold: 0.0,
+  t60: 0.5,
+  scatter: 0.5,
+  grain: 0.0,
+  groups: 0,
+  click: 0.0,
+  resonators: &[],
+  db: 0.0,
+};
+
+const TONE: PercTone = PercTone {
+  from: 1_000.0,
+  to: 1_000.0,
+  glide: 0.01,
+  warble_hz: 0.0,
+  warble: 0.0,
+  rough: 0.0,
+  drive: 0.0,
+  formant: 0.0,
+  formant_q: 1.0,
+  attack: 0.001,
+  hold: 0.0,
+  t60: 0.1,
+  db: 0.0,
+};
+
+/// The tom keys, low floor tom to high tom.
+const TOM_KEYS: [u8; 6] = [41, 43, 45, 47, 48, 50];
+/// Standard-kit pans of `TOM_KEYS`.
+const TOM_PANS: [f32; 6] = [0.4, 0.3, 0.15, 0.0, -0.1, -0.2];
+
+/// A set of six toms on `TOM_KEYS` with the Standard pans.
+fn toms(
+  note: u8,
+  specs: &'static [PercSpec; 6],
+  gains: [f32; 6],
+) -> Option<DrumPatch> {
+  let k = TOM_KEYS.iter().position(|&t| t == note)?;
+  Some(pan(perc(&specs[k], gains[k]), TOM_PANS[k]))
+}
+
+// --- Room ------------------------------------------------------------------
+// A small, damped kit: the same drums with much less ring (the reverb
+// supplies the room).
+const KICK_ROOM_MODES: [PercMode; 8] = membrane(54.0, 1.62, 0.2, 2.4);
+const KICK_ROOM_NOISE: [PercNoise; 3] = [
+  PercNoise {
+    vel: 0.6,
+    ..nz(500.0, 4_000.0, 4.0, 0.03)
+  },
+  nz(200.0, 800.0, 0.0, 0.025),
+  PercNoise {
+    attack: 0.006,
+    ..nz(150.0, 1_500.0, -18.0, 0.1)
+  },
+];
+const KICK_ROOM: PercSpec = PercSpec {
+  modes: &KICK_ROOM_MODES,
+  noise: &KICK_ROOM_NOISE,
+  ..KICK
+};
+const KICK_BIG_ROOM_MODES: [PercMode; 8] = membrane(50.0, 1.58, 0.26, 2.0);
+const KICK_BIG_ROOM: PercSpec = PercSpec {
+  modes: &KICK_BIG_ROOM_MODES,
+  noise: &KICK_ROOM_NOISE,
+  ..KICK_BIG
+};
+const SNARE_ROOM_MODES: [PercMode; 10] = retime(SNARE_MODES, 0.55);
+const SNARE_ROOM_NOISE: [PercNoise; 3] = [
+  PercNoise {
+    delay: 0.002,
+    attack: 0.002,
+    ..nz(2_200.0, 11_000.0, 1.0, 0.3)
+  },
+  PercNoise {
+    delay: 0.001,
+    attack: 0.002,
+    ..nz(500.0, 2_200.0, -14.0, 0.15)
+  },
+  PercNoise {
+    vel: 0.6,
+    ..nz(1_500.0, 14_000.0, -8.0, 0.01)
+  },
+];
+const SNARE_ROOM: PercSpec = PercSpec {
+  modes: &SNARE_ROOM_MODES,
+  noise: &SNARE_ROOM_NOISE,
+  ..SNARE
+};
+const TOM_ROOM_NOISE: [PercNoise; 2] = [
+  TOM_STICK,
+  PercNoise {
+    attack: 0.002,
+    ..nz(300.0, 3_000.0, -2.0, 0.25)
+  },
+];
+const TOM_ROOM_MODES: [[PercMode; 8]; 6] = [
+  retime(TOM_FLOOR_LO_MODES, 0.35),
+  retime(TOM_FLOOR_HI_MODES, 0.35),
+  retime(TOM_LO_MODES, 0.38),
+  retime(TOM_LO_MID_MODES, 0.4),
+  retime(TOM_HI_MID_MODES, 0.42),
+  retime(TOM_HI_MODES, 0.45),
+];
+const fn tom_room(k: usize) -> PercSpec {
+  PercSpec {
+    modes: &TOM_ROOM_MODES[k],
+    glide: 0.1,
+    noise: &TOM_ROOM_NOISE,
+    ..TOM
+  }
+}
+const TOMS_ROOM: [PercSpec; 6] = [
+  tom_room(0),
+  tom_room(1),
+  tom_room(2),
+  tom_room(3),
+  tom_room(4),
+  tom_room(5),
+];
+
+fn room_kit(note: u8) -> Option<DrumPatch> {
+  match note {
+    35 => Some(perc(&KICK_BIG_ROOM, 1.21)),
+    36 => Some(perc(&KICK_ROOM, 1.17)),
+    38 => Some(perc(&SNARE_ROOM, 1.34)),
+    40 => Some(perc(&SNARE_ROOM, 1.04)),
+    _ => toms(note, &TOMS_ROOM, [0.888, 1.18, 0.553, 0.654, 0.672, 0.616]),
+  }
+}
+
+// --- Power -----------------------------------------------------------------
+// Big rock kit: a fat, driven kick with a hard beater, a deep snare with
+// gated wires, toms tuned down and cut short.
+const KICK_POWER_MODES: [PercMode; 8] = membrane(46.0, 1.6, 0.5, 1.8);
+const KICK_POWER_NOISE: [PercNoise; 3] = [
+  PercNoise {
+    vel: 0.6,
+    ..nz(700.0, 6_000.0, 8.0, 0.03)
+  },
+  nz(200.0, 900.0, 4.0, 0.04),
+  PercNoise {
+    attack: 0.01,
+    hold: 0.08,
+    ..nz(100.0, 1_200.0, -10.0, 0.08)
+  },
+];
+const KICK_POWER: PercSpec = PercSpec {
+  modes: &KICK_POWER_MODES,
+  glide: 1.0,
+  glide_tau: 0.02,
+  hardness: 3_000.0,
+  noise: &KICK_POWER_NOISE,
+  drive: 1.6,
+  ..PercSpec::EMPTY
+};
+const KICK_POWER_2_MODES: [PercMode; 8] = membrane(41.0, 1.6, 0.6, 1.6);
+const KICK_POWER_2: PercSpec = PercSpec {
+  modes: &KICK_POWER_2_MODES,
+  ..KICK_POWER
+};
+const SNARE_POWER_MODES: [PercMode; 8] = [
+  m(172.0, 0.0, 0.3),
+  m(285.0, -1.0, 0.35),
+  m(410.0, -9.0, 0.3),
+  m(492.0, -11.0, 0.3),
+  m(585.0, -11.0, 0.3),
+  m(700.0, -13.0, 0.25),
+  m(900.0, -17.0, 0.2),
+  m(1_150.0, -20.0, 0.18),
+];
+const SNARE_POWER_NOISE: [PercNoise; 4] = [
+  // Wires through a gate: full for ~90 ms, then cut.
+  PercNoise {
+    delay: 0.002,
+    attack: 0.002,
+    hold: 0.09,
+    ..nz(1_800.0, 11_000.0, 4.0, 0.1)
+  },
+  PercNoise {
+    delay: 0.001,
+    attack: 0.002,
+    hold: 0.08,
+    ..nz(400.0, 2_000.0, -10.0, 0.08)
+  },
+  PercNoise {
+    vel: 0.6,
+    ..nz(1_500.0, 14_000.0, -6.0, 0.012)
+  },
+  // The big room behind the gate.
+  PercNoise {
+    delay: 0.01,
+    attack: 0.01,
+    ..nz(500.0, 6_000.0, -20.0, 0.5)
+  },
+];
+const SNARE_POWER: PercSpec = PercSpec {
+  modes: &SNARE_POWER_MODES,
+  glide: 0.08,
+  glide_tau: 0.02,
+  hardness: 2_500.0,
+  noise: &SNARE_POWER_NOISE,
+  drive: 1.3,
+  ..PercSpec::EMPTY
+};
+const TOM_POWER_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    vel: 0.6,
+    ..nz(900.0, 5_000.0, -2.0, 0.015)
+  },
+  PercNoise {
+    attack: 0.002,
+    hold: 0.15,
+    ..nz(200.0, 1_800.0, 0.0, 0.12)
+  },
+];
+const TOM_POWER_MODES: [[PercMode; 8]; 6] = [
+  membrane(70.0, 1.8, 1.1, 1.2),
+  membrane(83.0, 1.78, 1.0, 1.2),
+  membrane(100.0, 1.74, 0.9, 1.2),
+  membrane(126.0, 1.7, 0.8, 1.2),
+  membrane(151.0, 1.68, 0.75, 1.2),
+  membrane(183.0, 1.65, 0.7, 1.2),
+];
+const fn tom_power(k: usize) -> PercSpec {
+  PercSpec {
+    modes: &TOM_POWER_MODES[k],
+    glide: 0.2,
+    glide_tau: 0.05,
+    hardness: 2_000.0,
+    noise: &TOM_POWER_NOISE,
+    drive: 1.2,
+    ..PercSpec::EMPTY
+  }
+}
+const TOMS_POWER: [PercSpec; 6] = [
+  tom_power(0),
+  tom_power(1),
+  tom_power(2),
+  tom_power(3),
+  tom_power(4),
+  tom_power(5),
+];
+
+fn power_kit(note: u8) -> Option<DrumPatch> {
+  match note {
+    35 => Some(perc(&KICK_POWER_2, 1.26)),
+    36 => Some(perc(&KICK_POWER, 1.17)),
+    38 => Some(perc(&SNARE_POWER, 0.866)),
+    40 => Some(perc(&SNARE_POWER, 0.673)),
+    _ => toms(note, &TOMS_POWER, [1.07, 1.36, 0.622, 0.723, 0.723, 0.642]),
+  }
+}
+
+// --- Electronic --------------------------------------------------------------
+// Simmons-style pads: sine-like heads with a strong downward sweep and a
+// burst of noise, a zappy kick, a tone + noise snare, a gated snare and a
+// reverse cymbal.
+const KICK_ELEC_MODES: [PercMode; 2] =
+  [m(55.0, 0.0, 0.6), m(110.0, -20.0, 0.2)];
+const KICK_ELEC_NOISE: [PercNoise; 1] = [PercNoise {
+  vel: 0.5,
+  ..nz(1_000.0, 6_000.0, -2.0, 0.006)
+}];
+const KICK_ELEC: PercSpec = PercSpec {
+  modes: &KICK_ELEC_MODES,
+  glide: 2.0,
+  glide_tau: 0.012,
+  noise: &KICK_ELEC_NOISE,
+  drive: 1.2,
+  ..PercSpec::EMPTY
+};
+const SNARE_ELEC_MODES: [PercMode; 2] =
+  [m(190.0, 0.0, 0.15), m(380.0, -8.0, 0.1)];
+const SNARE_ELEC_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 0.001,
+    ..nz(1_500.0, 12_000.0, 12.0, 0.25)
+  },
+  nz(400.0, 1_500.0, 0.0, 0.08),
+];
+const SNARE_ELEC: PercSpec = PercSpec {
+  modes: &SNARE_ELEC_MODES,
+  glide: 0.4,
+  glide_tau: 0.02,
+  noise: &SNARE_ELEC_NOISE,
+  ..PercSpec::EMPTY
+};
+const SNARE_GATED_MODES: [PercMode; 10] = retime(SNARE_MODES, 0.4);
+const SNARE_GATED_NOISE: [PercNoise; 3] = [
+  PercNoise {
+    delay: 0.002,
+    attack: 0.002,
+    hold: 0.13,
+    ..nz(1_500.0, 11_000.0, 3.0, 0.03)
+  },
+  PercNoise {
+    delay: 0.001,
+    attack: 0.002,
+    hold: 0.12,
+    ..nz(400.0, 2_200.0, -8.0, 0.03)
+  },
+  PercNoise {
+    vel: 0.6,
+    ..nz(1_500.0, 14_000.0, -8.0, 0.01)
+  },
+];
+const SNARE_GATED: PercSpec = PercSpec {
+  modes: &SNARE_GATED_MODES,
+  noise: &SNARE_GATED_NOISE,
+  ..SNARE
+};
+const SIMMONS_NOISE: [PercNoise; 1] = [PercNoise {
+  vel: 0.4,
+  ..nz(300.0, 4_000.0, 4.0, 0.15)
+}];
+const fn simmons_modes(f0: f32) -> [PercMode; 2] {
+  [m(f0, 0.0, 0.7), m(f0 * 2.0, -20.0, 0.25)]
+}
+const SIMMONS_MODES: [[PercMode; 2]; 6] = [
+  simmons_modes(90.0),
+  simmons_modes(108.0),
+  simmons_modes(128.0),
+  simmons_modes(155.0),
+  simmons_modes(185.0),
+  simmons_modes(225.0),
+];
+const fn simmons(k: usize) -> PercSpec {
+  PercSpec {
+    modes: &SIMMONS_MODES[k],
+    glide: 0.6,
+    glide_tau: 0.15,
+    noise: &SIMMONS_NOISE,
+    ..PercSpec::EMPTY
+  }
+}
+const TOMS_ELEC: [PercSpec; 6] = [
+  simmons(0),
+  simmons(1),
+  simmons(2),
+  simmons(3),
+  simmons(4),
+  simmons(5),
+];
+// Reverse cymbal: a crash's wash swelling up for 1.4 s and cut dead.
+const REVERSE_CYMBAL_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 1.4,
+    ..nz(2_500.0, 14_000.0, 0.0, 0.05)
+  },
+  PercNoise {
+    attack: 1.4,
+    ..nz(700.0, 3_000.0, -10.0, 0.05)
+  },
+];
+const REVERSE_CYMBAL: PercSpec = PercSpec {
+  noise: &REVERSE_CYMBAL_NOISE,
+  ..PercSpec::EMPTY
+};
+
+fn electronic_kit(note: u8) -> Option<DrumPatch> {
+  match note {
+    36 => Some(perc(&KICK_ELEC, 0.985)),
+    38 => Some(perc(&SNARE_ELEC, 0.584)),
+    40 => Some(perc(&SNARE_GATED, 0.512)),
+    52 => Some(pan(perc(&REVERSE_CYMBAL, 0.646), 0.5)),
+    _ => toms(note, &TOMS_ELEC, [1.11, 1.37, 0.602, 0.669, 0.659, 0.571]),
+  }
+}
+
+// --- TR-808 ------------------------------------------------------------------
+// The analog drum machine: a sine kick with a short pitch drop and a long
+// boom, a snare of two detuned tones and high-passed noise, sine toms and
+// congas, rim shot, multi-burst clap, and the metal voices built from six
+// square oscillators (205.3, 304.4, 369.6, 522.7, 540, 800 Hz) behind
+// band-passes: hats above ~7 kHz, the cymbal from ~3 kHz, the cowbell from
+// the 540 and 800 Hz pair alone.
+const KICK_808_MODES: [PercMode; 2] = [m(50.0, 0.0, 1.2), m(100.0, -30.0, 0.3)];
+const KICK_808_NOISE: [PercNoise; 1] = [nz(1_000.0, 5_000.0, -14.0, 0.004)];
+const KICK_808: PercSpec = PercSpec {
+  modes: &KICK_808_MODES,
+  glide: 0.35,
+  glide_tau: 0.008,
+  noise: &KICK_808_NOISE,
+  ..PercSpec::EMPTY
+};
+const KICK_808_LONG_MODES: [PercMode; 2] =
+  [m(47.0, 0.0, 2.0), m(94.0, -30.0, 0.4)];
+const KICK_808_LONG: PercSpec = PercSpec {
+  modes: &KICK_808_LONG_MODES,
+  ..KICK_808
+};
+const SNARE_808_MODES: [PercMode; 2] =
+  [m(180.0, 0.0, 0.18), m(330.0, -3.0, 0.12)];
+const SNARE_808_NOISE: [PercNoise; 1] = [nz(1_800.0, 12_000.0, 14.0, 0.22)];
+const SNARE_808: PercSpec = PercSpec {
+  modes: &SNARE_808_MODES,
+  glide: 0.05,
+  glide_tau: 0.01,
+  noise: &SNARE_808_NOISE,
+  ..PercSpec::EMPTY
+};
+const RIM_808_MODES: [PercMode; 2] =
+  [m(455.0, -4.0, 0.025), m(1_667.0, 0.0, 0.02)];
+const RIM_808_NOISE: [PercNoise; 1] = [nz(2_000.0, 10_000.0, 2.0, 0.004)];
+const RIM_808: PercSpec = PercSpec {
+  modes: &RIM_808_MODES,
+  noise: &RIM_808_NOISE,
+  drive: 1.5,
+  ..PercSpec::EMPTY
+};
+const CLAP_808_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    bursts: 4,
+    spacing: 0.01,
+    ..nz(900.0, 1_900.0, 2.0, 0.015)
+  },
+  PercNoise {
+    delay: 0.03,
+    attack: 0.002,
+    ..nz(800.0, 2_000.0, -6.0, 0.3)
+  },
+];
+const CLAP_808: PercSpec = PercSpec {
+  noise: &CLAP_808_NOISE,
+  ..PercSpec::EMPTY
+};
+const fn sine_drum(f0: f32, t60: f32) -> [PercMode; 2] {
+  [m(f0, 0.0, t60), m(f0 * 2.0, -30.0, t60 * 0.3)]
+}
+const TOM_808_MODES: [[PercMode; 2]; 6] = [
+  sine_drum(82.0, 0.9),
+  sine_drum(98.0, 0.85),
+  sine_drum(122.0, 0.75),
+  sine_drum(146.0, 0.7),
+  sine_drum(175.0, 0.6),
+  sine_drum(220.0, 0.55),
+];
+const TOM_808_NOISE: [PercNoise; 1] = [nz(400.0, 3_000.0, -12.0, 0.02)];
+const fn tom_808(k: usize) -> PercSpec {
+  PercSpec {
+    modes: &TOM_808_MODES[k],
+    glide: 0.12,
+    glide_tau: 0.06,
+    noise: &TOM_808_NOISE,
+    ..PercSpec::EMPTY
+  }
+}
+const TOMS_808: [PercSpec; 6] = [
+  tom_808(0),
+  tom_808(1),
+  tom_808(2),
+  tom_808(3),
+  tom_808(4),
+  tom_808(5),
+];
+const CONGA_808_MODES: [[PercMode; 2]; 3] = [
+  sine_drum(370.0, 0.22),
+  sine_drum(280.0, 0.3),
+  sine_drum(190.0, 0.38),
+];
+const fn conga_808(k: usize) -> PercSpec {
+  PercSpec {
+    modes: &CONGA_808_MODES[k],
+    glide: 0.06,
+    glide_tau: 0.03,
+    noise: &TOM_808_NOISE,
+    ..PercSpec::EMPTY
+  }
+}
+const CONGAS_808: [PercSpec; 3] = [conga_808(0), conga_808(1), conga_808(2)];
+
+const TR808_OSC: [f32; 6] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0];
+const HAT_808_N: usize = square_count(TR808_OSC, 6_500.0, 15_000.0);
+const HAT_808_CLOSED_MODES: [PercMode; HAT_808_N] =
+  square_partials(TR808_OSC, 6_500.0, 15_000.0, 0.09, 0.06);
+const HAT_808_OPEN_MODES: [PercMode; HAT_808_N] =
+  square_partials(TR808_OSC, 6_500.0, 15_000.0, 0.9, 0.6);
+const HAT_808_CLOSED: PercSpec = PercSpec {
+  modes: &HAT_808_CLOSED_MODES,
+  ..PercSpec::EMPTY
+};
+const HAT_808_OPEN: PercSpec = PercSpec {
+  modes: &HAT_808_OPEN_MODES,
+  ..PercSpec::EMPTY
+};
+const CYMBAL_808_N: usize = square_count(TR808_OSC, 3_000.0, 15_000.0);
+const CYMBAL_808_MODES: [PercMode; CYMBAL_808_N] =
+  square_partials(TR808_OSC, 3_000.0, 15_000.0, 2.2, 0.7);
+const CYMBAL_808_NOISE: [PercNoise; 1] = [nz(6_000.0, 14_000.0, 4.0, 0.15)];
+const CYMBAL_808: PercSpec = PercSpec {
+  modes: &CYMBAL_808_MODES,
+  noise: &CYMBAL_808_NOISE,
+  ..PercSpec::EMPTY
+};
+const COWBELL_808_OSC: [f32; 2] = [540.0, 800.0];
+const COWBELL_808_N: usize = square_count(COWBELL_808_OSC, 500.0, 5_000.0);
+const COWBELL_808_MODES: [PercMode; COWBELL_808_N] =
+  square_partials(COWBELL_808_OSC, 500.0, 5_000.0, 0.3, 0.15);
+const COWBELL_808: PercSpec = PercSpec {
+  modes: &COWBELL_808_MODES,
+  hardness: 2_000.0,
+  ..PercSpec::EMPTY
+};
+const CLAVES_808_MODES: [PercMode; 1] = [m(2_500.0, 0.0, 0.08)];
+const CLAVES_808: PercSpec = PercSpec {
+  modes: &CLAVES_808_MODES,
+  ..PercSpec::EMPTY
+};
+const MARACAS_808_NOISE: [PercNoise; 1] = [PercNoise {
+  attack: 0.004,
+  ..nz(5_000.0, 14_000.0, 0.0, 0.05)
+}];
+const MARACAS_808: PercSpec = PercSpec {
+  noise: &MARACAS_808_NOISE,
+  ..PercSpec::EMPTY
+};
+
+fn tr808_kit(note: u8) -> Option<DrumPatch> {
+  Some(match note {
+    35 => perc(&KICK_808_LONG, 0.631),
+    36 => perc(&KICK_808, 0.632),
+    37 => perc(&RIM_808, 2.83),
+    38 => perc(&SNARE_808, 0.497),
+    39 => perc(&CLAP_808, 6.06),
+    40 => perc(&SNARE_808, 0.387),
+    42 => pan(group(perc(&HAT_808_CLOSED, 1.33), 1), -0.35),
+    44 => pan(group(perc(&HAT_808_CLOSED, 1.49), 1), -0.35),
+    46 => pan(group(perc(&HAT_808_OPEN, 0.483), 1), -0.35),
+    49 => pan(perc(&CYMBAL_808, 0.439), -0.4),
+    56 => perc(&COWBELL_808, 0.45),
+    62 => pan(perc(&CONGAS_808[0], 0.726), -0.1),
+    63 => pan(perc(&CONGAS_808[1], 1.11), -0.1),
+    64 => pan(perc(&CONGAS_808[2], 1.3), -0.25),
+    70 => perc(&MARACAS_808, 2.45),
+    75 => perc(&CLAVES_808, 1.82),
+    _ => {
+      return toms(note, &TOMS_808, [1.05, 1.32, 0.616, 0.708, 0.745, 0.681]);
+    }
+  })
+}
+
+// --- Jazz ----------------------------------------------------------------------
+// A small bop kit: a lower-tension, longer-ringing kick with a felt beater
+// and open toms tuned high.
+const KICK_JAZZ_MODES: [PercMode; 8] = membrane(62.0, 1.6, 0.8, 1.4);
+const KICK_JAZZ_NOISE: [PercNoise; 3] = [
+  PercNoise {
+    vel: 0.6,
+    ..nz(400.0, 3_000.0, -2.0, 0.03)
+  },
+  nz(150.0, 700.0, -2.0, 0.04),
+  PercNoise {
+    attack: 0.01,
+    ..nz(120.0, 1_200.0, -10.0, 0.4)
+  },
+];
+const KICK_JAZZ: PercSpec = PercSpec {
+  modes: &KICK_JAZZ_MODES,
+  glide: 0.25,
+  glide_tau: 0.03,
+  hardness: 1_500.0,
+  noise: &KICK_JAZZ_NOISE,
+  ..PercSpec::EMPTY
+};
+const KICK_JAZZ_2_MODES: [PercMode; 8] = membrane(56.0, 1.6, 0.9, 1.4);
+const KICK_JAZZ_2: PercSpec = PercSpec {
+  modes: &KICK_JAZZ_2_MODES,
+  ..KICK_JAZZ
+};
+const TOM_JAZZ_MODES: [[PercMode; 8]; 6] = [
+  membrane(115.0, 1.8, 3.0, 0.9),
+  membrane(137.0, 1.76, 2.6, 0.9),
+  membrane(164.0, 1.72, 2.2, 0.9),
+  membrane(207.0, 1.68, 1.8, 0.9),
+  membrane(249.0, 1.66, 1.6, 0.9),
+  membrane(300.0, 1.64, 1.4, 0.9),
+];
+const fn tom_jazz(k: usize) -> PercSpec {
+  PercSpec {
+    modes: &TOM_JAZZ_MODES[k],
+    glide: 0.06,
+    ..TOM
+  }
+}
+const TOMS_JAZZ: [PercSpec; 6] = [
+  tom_jazz(0),
+  tom_jazz(1),
+  tom_jazz(2),
+  tom_jazz(3),
+  tom_jazz(4),
+  tom_jazz(5),
+];
+
+/// Kick and toms of the Jazz kit, shared by the Brush kit.
+fn jazz_drums(note: u8) -> Option<DrumPatch> {
+  match note {
+    35 => Some(perc(&KICK_JAZZ_2, 0.714)),
+    36 => Some(perc(&KICK_JAZZ, 0.641)),
+    _ => toms(note, &TOMS_JAZZ, [0.59, 0.754, 0.348, 0.413, 0.418, 0.382]),
+  }
+}
+
+// --- Brush -----------------------------------------------------------------------
+// Wire brushes on the snare (GS: 38 tap, 39 slap, 40 swirl): hundreds of
+// thin wires land over a few ms, so the attack is soft and the sound is
+// mostly the snare wires' noise with little head.
+const BRUSH_TAP_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 0.003,
+    ..nz(2_000.0, 10_000.0, 0.0, 0.12)
+  },
+  PercNoise {
+    attack: 0.003,
+    ..nz(600.0, 2_000.0, -12.0, 0.08)
+  },
+];
+const BRUSH_TAP: PercSpec = PercSpec {
+  modes: &SNARE_MODES,
+  modes_db: -14.0,
+  hardness: 1_200.0,
+  noise: &BRUSH_TAP_NOISE,
+  ..PercSpec::EMPTY
+};
+const BRUSH_SLAP_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 0.004,
+    bursts: 3,
+    spacing: 0.004,
+    ..nz(1_800.0, 11_000.0, 4.0, 0.3)
+  },
+  PercNoise {
+    attack: 0.004,
+    ..nz(500.0, 2_000.0, -10.0, 0.15)
+  },
+];
+const BRUSH_SLAP: PercSpec = PercSpec {
+  modes: &SNARE_MODES,
+  modes_db: -8.0,
+  hardness: 1_500.0,
+  noise: &BRUSH_SLAP_NOISE,
+  ..PercSpec::EMPTY
+};
+const BRUSH_SWIRL_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 0.25,
+    hold: 0.45,
+    ..nz(1_500.0, 9_000.0, 0.0, 0.5)
+  },
+  PercNoise {
+    delay: 0.1,
+    attack: 0.35,
+    hold: 0.3,
+    ..nz(3_000.0, 8_000.0, -6.0, 0.4)
+  },
+];
+const BRUSH_SWIRL: PercSpec = PercSpec {
+  noise: &BRUSH_SWIRL_NOISE,
+  ..PercSpec::EMPTY
+};
+
+fn brush_kit(note: u8) -> Option<DrumPatch> {
+  match note {
+    38 => Some(perc(&BRUSH_TAP, 3.31)),
+    39 => Some(perc(&BRUSH_SLAP, 1.09)),
+    40 => Some(perc(&BRUSH_SWIRL, 0.495)),
+    _ => jazz_drums(note),
+  }
+}
+
+// --- Orchestra -------------------------------------------------------------------
+// Concert percussion: a big, low bass drum struck with a soft beater, a
+// concert snare, timpani F2–F3 on 41–53, a pair of hand (clash) cymbals on
+// 57 and a suspended concert cymbal on 59; the hi-hats and ride move to
+// 27–30 (GS).
+const CONCERT_BD_NOISE: [PercNoise; 1] = [nz(60.0, 500.0, -8.0, 0.15)];
+const CONCERT_BD_MODES: [PercMode; 8] = membrane(42.0, 1.52, 3.0, 1.2);
+const CONCERT_BD: PercSpec = PercSpec {
+  modes: &CONCERT_BD_MODES,
+  glide: 0.04,
+  glide_tau: 0.05,
+  hardness: 500.0,
+  noise: &CONCERT_BD_NOISE,
+  ..PercSpec::EMPTY
+};
+const CONCERT_BD_2_MODES: [PercMode; 8] = membrane(36.0, 1.5, 3.5, 1.2);
+const CONCERT_BD_2: PercSpec = PercSpec {
+  modes: &CONCERT_BD_2_MODES,
+  ..CONCERT_BD
+};
+// Tighter heads, tuned higher, and more wires.
+const CONCERT_SD_MODES: [PercMode; 10] = retune(retime(SNARE_MODES, 0.8), 1.2);
+const CONCERT_SD_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    delay: 0.0015,
+    attack: 0.002,
+    ..nz(3_000.0, 13_000.0, 3.0, 0.6)
+  },
+  PercNoise {
+    vel: 0.6,
+    ..nz(1_500.0, 14_000.0, -12.0, 0.008)
+  },
+];
+const CONCERT_SD: PercSpec = PercSpec {
+  modes: &CONCERT_SD_MODES,
+  hardness: 3_000.0,
+  noise: &CONCERT_SD_NOISE,
+  ..SNARE
+};
+/// Timpani modes: the air-loaded membrane (as `patches::TIMPANI`), tuned so
+/// the (1,1) mode — the heard pitch — lands on `key`; the (0,1) mode is a
+/// short thump below it.
+const fn timpani_modes(key: u8) -> [PercMode; 7] {
+  tuned(
+    key_hz(key),
+    [
+      (0.86, -6.0, 0.25),
+      (1.0, 0.0, 3.2),
+      (1.50, -5.2, 2.6),
+      (1.98, -9.1, 2.1),
+      (2.44, -14.0, 1.6),
+      (2.94, -20.0, 1.3),
+      (3.42, -26.0, 1.0),
+    ],
+  )
+}
+const TIMPANI_MODES: [[PercMode; 7]; 13] = {
+  let mut out = [[m(0.0, 0.0, 0.0); 7]; 13];
+  let mut k = 0;
+  while k < 13 {
+    out[k] = timpani_modes(41 + k as u8);
+    k += 1;
+  }
+  out
+};
+const TIMPANI_NOISE: [PercNoise; 1] = [nz(200.0, 2_500.0, -14.0, 0.03)];
+const fn timpani(k: usize) -> PercSpec {
+  PercSpec {
+    modes: &TIMPANI_MODES[k],
+    glide: 0.02,
+    glide_tau: 0.05,
+    hardness: 900.0,
+    noise: &TIMPANI_NOISE,
+    ..PercSpec::EMPTY
+  }
+}
+const TIMPANI: [PercSpec; 13] = [
+  timpani(0),
+  timpani(1),
+  timpani(2),
+  timpani(3),
+  timpani(4),
+  timpani(5),
+  timpani(6),
+  timpani(7),
+  timpani(8),
+  timpani(9),
+  timpani(10),
+  timpani(11),
+  timpani(12),
+];
+// A pair of hand cymbals clashed together: crash-like, with more noise
+// from the plates rubbing and a long ring.
+const HAND_CYMBAL: CymbalSpec = CymbalSpec {
+  seed: 157,
+  lo: 120.0,
+  ring: 9.0,
+  floor_db: -2.0,
+  brightness: 6_000.0,
+  stick: 0.4,
+  stick_tau: 0.04,
+  sizzle: 0.12,
+  ..CRASH_1
+};
+// Suspended cymbal with a soft mallet: dark, no stick, a slow swell.
+const CONCERT_CYMBAL_BANDS: [CymbalBand; 8] = [
+  band(150.0, -24.0, 0.0, 0.05),
+  band(300.0, -6.0, 0.0, 0.08),
+  band(600.0, 0.0, 0.0, 0.1),
+  band(1_200.0, -2.0, 0.6, 0.12),
+  band(2_400.0, 2.0, 0.9, 0.15),
+  band(4_800.0, -2.0, 0.9, 0.2),
+  band(9_000.0, -12.0, 0.8, 0.2),
+  band(13_000.0, -24.0, 0.0, 0.2),
+];
+const CONCERT_CYMBAL: CymbalSpec = CymbalSpec {
+  seed: 159,
+  lo: 110.0,
+  bands: &CONCERT_CYMBAL_BANDS,
+  ring: 9.0,
+  brightness: 3_500.0,
+  stick: 0.02,
+  sizzle: 0.05,
+  ..CRASH_1
+};
+
+fn orchestra_kit(note: u8) -> Option<DrumPatch> {
+  Some(match note {
+    // GS moves the hi-hats and ride below the kit.
+    27 => drum_patch(42),
+    28 => drum_patch(44),
+    29 => drum_patch(46),
+    30 => drum_patch(51),
+    35 => perc(&CONCERT_BD_2, 0.458),
+    36 => perc(&CONCERT_BD, 0.4),
+    38 => perc(&CONCERT_SD, 0.902),
+    40 => perc(&CONCERT_SD, 0.701),
+    39 => drum_patch(85),
+    41..=53 => {
+      let k = (note - 41) as usize;
+      // Laid out low (left) to high (right), as the timpanist sees them.
+      const GAIN: [f32; 13] = [
+        0.722, 0.719, 0.723, 0.721, 0.723, 0.724, 0.722, 0.722, 0.722, 0.724,
+        0.725, 0.724, 0.723,
+      ];
+      pan(perc(&TIMPANI[k], GAIN[k]), -0.3 + 0.05 * k as f32)
+    }
+    57 => pan(cymbal(&HAND_CYMBAL, 0.182), 0.35),
+    59 => pan(cymbal(&CONCERT_CYMBAL, 0.179), 0.45),
+    _ => return None,
+  })
+}
+
+// --- SFX -------------------------------------------------------------------------
+// The GS SFX set (keys 39–84). 39–46 are the Standard kit's effects moved
+// up; the rest are built from the same layers. Laughing, screaming, car
+// pass and dog can't be made convincingly from them and stay silent.
+
+// Guitar fret noise: a finger sliding on a wound string — regular ridge
+// scrapes through the string's resonances, over a faint low ring.
+const FRET_RES: [Resonator; 3] = [
+  rz(1_200.0, 4.0, 0.0),
+  rz(2_300.0, 4.0, -3.0),
+  rz(4_000.0, 3.0, -9.0),
+];
+const FRET_MODES: [PercMode; 2] = [m(110.0, 0.0, 0.6), m(220.0, -6.0, 0.4)];
+const FRET_NOISE: PercSpec = PercSpec {
+  modes: &FRET_MODES,
+  modes_db: -26.0,
+  particles: Some(Particles {
+    rate: 140.0,
+    regular: 0.8,
+    attack: 0.02,
+    hold: 0.15,
+    t60: 0.1,
+    scatter: 0.4,
+    grain: 0.006,
+    resonators: &FRET_RES,
+    db: 10.0,
+    ..PARTICLES
+  }),
+  ..PercSpec::EMPTY
+};
+// Cutting noise: a muted strum, the pick crossing six damped strings.
+const CUT_UP_NOISE: [PercNoise; 1] = [PercNoise {
+  bursts: 6,
+  spacing: 0.007,
+  ..nz(900.0, 6_000.0, 0.0, 0.015)
+}];
+const CUT_DOWN_NOISE: [PercNoise; 1] = [PercNoise {
+  bursts: 6,
+  spacing: 0.008,
+  ..nz(600.0, 4_500.0, 0.0, 0.018)
+}];
+const CUT_MODES: [PercMode; 3] = [
+  m(98.0, 0.0, 0.06),
+  m(147.0, -3.0, 0.05),
+  m(196.0, -6.0, 0.05),
+];
+const CUT_UP: PercSpec = PercSpec {
+  modes: &CUT_MODES,
+  modes_db: -22.0,
+  noise: &CUT_UP_NOISE,
+  ..PercSpec::EMPTY
+};
+const CUT_DOWN: PercSpec = PercSpec {
+  modes: &CUT_MODES,
+  modes_db: -20.0,
+  noise: &CUT_DOWN_NOISE,
+  ..PercSpec::EMPTY
+};
+// Double-bass string slap: the string snapping back onto the fingerboard.
+const BASS_SLAP_MODES: [PercMode; 4] = [
+  m(41.2, 0.0, 0.3),
+  m(82.4, -4.0, 0.25),
+  m(123.6, -8.0, 0.2),
+  m(1_900.0, -18.0, 0.03),
+];
+const BASS_SLAP_NOISE: [PercNoise; 1] = [PercNoise {
+  vel: 0.5,
+  ..nz(1_200.0, 8_000.0, 0.0, 0.012)
+}];
+const BASS_SLAP: PercSpec = PercSpec {
+  modes: &BASS_SLAP_MODES,
+  noise: &BASS_SLAP_NOISE,
+  ..PercSpec::EMPTY
+};
+// Flute key click: a pad closing on a tone hole.
+const KEY_CLICK_MODES: [PercMode; 3] = [
+  m(900.0, -6.0, 0.03),
+  m(1_800.0, 0.0, 0.02),
+  m(3_100.0, -6.0, 0.015),
+];
+const KEY_CLICK_NOISE: [PercNoise; 1] = [nz(1_000.0, 6_000.0, 4.0, 0.006)];
+const KEY_CLICK: PercSpec = PercSpec {
+  modes: &KEY_CLICK_MODES,
+  noise: &KEY_CLICK_NOISE,
+  ..PercSpec::EMPTY
+};
+// Punch: a fist on a body — a dull low thud and a skin slap.
+const PUNCH_MODES: [PercMode; 3] = [
+  m(85.0, 0.0, 0.14),
+  m(150.0, -4.0, 0.09),
+  m(260.0, -10.0, 0.06),
+];
+const PUNCH_NOISE: [PercNoise; 2] = [
+  nz(200.0, 3_000.0, 18.0, 0.05),
+  PercNoise {
+    vel: 0.6,
+    ..nz(2_000.0, 9_000.0, 10.0, 0.008)
+  },
+];
+const PUNCH: PercSpec = PercSpec {
+  modes: &PUNCH_MODES,
+  glide: 0.3,
+  glide_tau: 0.02,
+  noise: &PUNCH_NOISE,
+  ..PercSpec::EMPTY
+};
+// Heart beat: "lub-dub", two low thumps 0.17 s apart.
+const HEART_MODES: [PercMode; 4] = [
+  md(45.0, 0.0, 0.15, 0.0),
+  md(70.0, -6.0, 0.1, 0.0),
+  md(52.0, -3.0, 0.12, 0.17),
+  md(82.0, -8.0, 0.08, 0.17),
+];
+const HEART_BEAT: PercSpec = PercSpec {
+  modes: &HEART_MODES,
+  hardness: 300.0,
+  ..PercSpec::EMPTY
+};
+// Footsteps: a heel thud and the scuff of the sole; the second is a hard
+// heel on a hard floor.
+const STEP_MODES: [PercMode; 2] = [m(120.0, 0.0, 0.06), m(260.0, -6.0, 0.05)];
+const STEP_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 0.004,
+    ..nz(300.0, 3_000.0, 14.0, 0.04)
+  },
+  PercNoise {
+    delay: 0.03,
+    attack: 0.02,
+    ..nz(1_500.0, 6_000.0, 4.0, 0.06)
+  },
+];
+const FOOTSTEP: PercSpec = PercSpec {
+  modes: &STEP_MODES,
+  noise: &STEP_NOISE,
+  ..PercSpec::EMPTY
+};
+const HEEL_MODES: [PercMode; 3] = [
+  m(180.0, -6.0, 0.05),
+  m(1_400.0, 0.0, 0.04),
+  m(2_700.0, -6.0, 0.03),
+];
+const HEEL_NOISE: [PercNoise; 1] = [nz(1_000.0, 10_000.0, 10.0, 0.012)];
+const FOOTSTEP_2: PercSpec = PercSpec {
+  modes: &HEEL_MODES,
+  noise: &HEEL_NOISE,
+  ..PercSpec::EMPTY
+};
+// Applause: a crowd's claps at random, each a short burst through the
+// cupped-palm resonance.
+const APPLAUSE_RES: [Resonator; 3] = [
+  rz(800.0, 1.5, -6.0),
+  rz(1_300.0, 2.0, 0.0),
+  rz(2_500.0, 2.0, -3.0),
+];
+const APPLAUSE: PercSpec = PercSpec {
+  particles: Some(Particles {
+    rate: 70.0,
+    attack: 0.3,
+    hold: 1.4,
+    t60: 1.5,
+    scatter: 0.8,
+    grain: 0.01,
+    resonators: &APPLAUSE_RES,
+    db: 12.0,
+    ..PARTICLES
+  }),
+  ..PercSpec::EMPTY
+};
+// Door creak: the hinge's stick–slip, a buzzy pulse train slowly rising in
+// rate, through the door panel's resonance.
+const DOOR_CREAK: PercSpec = PercSpec {
+  tone: Some(PercTone {
+    from: 85.0,
+    to: 150.0,
+    glide: 0.5,
+    warble_hz: 14.0,
+    warble: 0.1,
+    rough: 0.9,
+    drive: 8.0,
+    formant: 1_500.0,
+    formant_q: 3.0,
+    attack: 0.1,
+    hold: 0.6,
+    t60: 0.3,
+    ..TONE
+  }),
+  ..PercSpec::EMPTY
+};
+// Door slam: the panel's low modes, the frame's crack, the latch a moment
+// later.
+const DOOR_MODES: [PercMode; 5] = [
+  m(70.0, 0.0, 0.25),
+  m(140.0, -4.0, 0.2),
+  m(230.0, -8.0, 0.15),
+  m(410.0, -12.0, 0.1),
+  md(2_500.0, -14.0, 0.05, 0.025),
+];
+const DOOR_NOISE: [PercNoise; 1] = [nz(100.0, 2_500.0, 20.0, 0.08)];
+const DOOR: PercSpec = PercSpec {
+  modes: &DOOR_MODES,
+  noise: &DOOR_NOISE,
+  ..PercSpec::EMPTY
+};
+// Wind chimes: five tubes (an A pentatonic) knocked in a loose order, each
+// with its inharmonic overtone.
+const CHIME_MODES: [PercMode; 24] = {
+  const TUBES: [f32; 5] = [1_760.0, 1_975.5, 2_349.3, 2_637.0, 2_960.0];
+  const ORDER: [usize; 12] = [0, 3, 1, 4, 2, 0, 4, 1, 3, 2, 4, 0];
+  const DB: [f32; 12] = [
+    0.0, -3.0, -6.0, -2.0, -8.0, -4.0, -5.0, -9.0, -7.0, -10.0, -12.0, -14.0,
+  ];
+  const GAP: [f32; 12] = [
+    0.0, 0.09, 0.21, 0.27, 0.4, 0.47, 0.62, 0.7, 0.86, 1.0, 1.18, 1.4,
+  ];
+  let mut out = [m(0.0, 0.0, 0.0); 24];
+  let mut k = 0;
+  while k < 12 {
+    let f = TUBES[ORDER[k]];
+    out[2 * k] = md(f, DB[k], 2.5, GAP[k]);
+    out[2 * k + 1] = md(f * 2.76, DB[k] - 8.0, 1.2, GAP[k]);
+    k += 1;
+  }
+  out
+};
+const WIND_CHIMES: PercSpec = PercSpec {
+  modes: &CHIME_MODES,
+  ..PercSpec::EMPTY
+};
+// Car engine idling: regular firing pulses through the exhaust's low
+// resonances.
+const ENGINE_RES: [Resonator; 3] = [
+  rz(120.0, 2.0, 0.0),
+  rz(300.0, 2.0, -4.0),
+  rz(700.0, 2.0, -10.0),
+];
+const CAR_ENGINE: PercSpec = PercSpec {
+  particles: Some(Particles {
+    rate: 35.0,
+    regular: 0.85,
+    attack: 0.3,
+    hold: 1.5,
+    t60: 0.8,
+    scatter: 0.3,
+    grain: 0.02,
+    resonators: &ENGINE_RES,
+    db: 18.0,
+    ..PARTICLES
+  }),
+  ..PercSpec::EMPTY
+};
+// Car stop: tyres screeching, a rough falling squeal over road noise.
+const SKID_NOISE: [PercNoise; 1] = [PercNoise {
+  attack: 0.03,
+  hold: 0.7,
+  ..nz(800.0, 5_000.0, 6.0, 0.3)
+}];
+const CAR_STOP: PercSpec = PercSpec {
+  noise: &SKID_NOISE,
+  tone: Some(PercTone {
+    from: 1_800.0,
+    to: 1_250.0,
+    glide: 0.6,
+    warble_hz: 30.0,
+    warble: 0.04,
+    rough: 0.7,
+    drive: 1.0,
+    formant: 1_600.0,
+    formant_q: 1.5,
+    attack: 0.03,
+    hold: 0.8,
+    t60: 0.3,
+    ..TONE
+  }),
+  ..PercSpec::EMPTY
+};
+// Car crash: impact, crumpling metal and falling glass.
+const CRASH_METAL: [PercMode; 6] = [
+  m(95.0, 0.0, 0.3),
+  m(410.0, -6.0, 0.6),
+  m(737.0, -8.0, 0.7),
+  m(1_190.0, -10.0, 0.8),
+  m(1_830.0, -12.0, 0.6),
+  m(2_710.0, -14.0, 0.5),
+];
+const CRASH_NOISE: [PercNoise; 2] = [
+  nz(150.0, 8_000.0, 22.0, 0.5),
+  PercNoise {
+    delay: 0.04,
+    bursts: 4,
+    spacing: 0.08,
+    ..nz(300.0, 3_000.0, 16.0, 0.12)
+  },
+];
+const GLASS_RES: [Resonator; 4] = [
+  rz(4_200.0, 30.0, 0.0),
+  rz(5_600.0, 30.0, -2.0),
+  rz(7_300.0, 30.0, -3.0),
+  rz(9_100.0, 30.0, -5.0),
+];
+const CAR_CRASH: PercSpec = PercSpec {
+  modes: &CRASH_METAL,
+  noise: &CRASH_NOISE,
+  particles: Some(Particles {
+    rate: 250.0,
+    delay: 0.05,
+    attack: 0.05,
+    hold: 0.2,
+    t60: 0.8,
+    scatter: 0.8,
+    resonators: &GLASS_RES,
+    db: 34.0,
+    ..PARTICLES
+  }),
+  ..PercSpec::EMPTY
+};
+// Siren: a slow wail around 750 Hz.
+const SIREN: PercSpec = PercSpec {
+  tone: Some(PercTone {
+    from: 750.0,
+    to: 750.0,
+    warble_hz: 0.35,
+    warble: 0.3,
+    drive: 0.6,
+    attack: 0.2,
+    hold: 2.5,
+    t60: 0.8,
+    ..TONE
+  }),
+  ..PercSpec::EMPTY
+};
+// Train: the chuff of a steam engine, with steam hiss.
+const TRAIN_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    bursts: 14,
+    spacing: 0.17,
+    attack: 0.01,
+    ..nz(150.0, 1_800.0, 10.0, 0.12)
+  },
+  PercNoise {
+    attack: 0.1,
+    hold: 2.0,
+    ..nz(2_000.0, 8_000.0, -8.0, 0.5)
+  },
+];
+const TRAIN: PercSpec = PercSpec {
+  noise: &TRAIN_NOISE,
+  ..PercSpec::EMPTY
+};
+// Jet plane: a swelling roar and a turbine whine sinking as it passes.
+const JET_NOISE: [PercNoise; 1] = [PercNoise {
+  attack: 1.0,
+  hold: 1.2,
+  ..nz(200.0, 4_000.0, 0.0, 1.5)
+}];
+const JETPLANE: PercSpec = PercSpec {
+  noise: &JET_NOISE,
+  tone: Some(PercTone {
+    from: 3_500.0,
+    to: 2_400.0,
+    glide: 1.5,
+    attack: 0.8,
+    hold: 1.4,
+    t60: 1.5,
+    db: -26.0,
+    ..TONE
+  }),
+  ..PercSpec::EMPTY
+};
+// Helicopter: regular blade slaps through low resonances.
+const ROTOR_RES: [Resonator; 3] = [
+  rz(150.0, 1.5, 0.0),
+  rz(400.0, 1.5, -6.0),
+  rz(1_200.0, 1.5, -14.0),
+];
+const HELICOPTER: PercSpec = PercSpec {
+  particles: Some(Particles {
+    rate: 13.0,
+    regular: 1.0,
+    attack: 0.3,
+    hold: 2.2,
+    t60: 0.8,
+    scatter: 0.1,
+    grain: 0.04,
+    resonators: &ROTOR_RES,
+    db: 18.0,
+    ..PARTICLES
+  }),
+  ..PercSpec::EMPTY
+};
+// Starship: a rising, throbbing drone.
+const STARSHIP: PercSpec = PercSpec {
+  tone: Some(PercTone {
+    from: 200.0,
+    to: 1_200.0,
+    glide: 1.5,
+    warble_hz: 6.0,
+    warble: 0.05,
+    drive: 1.5,
+    attack: 0.3,
+    hold: 1.5,
+    t60: 1.0,
+    ..TONE
+  }),
+  ..PercSpec::EMPTY
+};
+// Gun shot: muzzle crack, blast, a falling boom and the echo tail.
+const GUN_MODES: [PercMode; 2] = [m(60.0, 0.0, 0.3), m(95.0, -4.0, 0.2)];
+const GUN_NOISE: [PercNoise; 3] = [
+  nz(1_000.0, 12_000.0, 26.0, 0.02),
+  nz(100.0, 3_000.0, 22.0, 0.12),
+  PercNoise {
+    delay: 0.01,
+    attack: 0.02,
+    ..nz(200.0, 2_000.0, 8.0, 0.8)
+  },
+];
+const GUN_SHOT: PercSpec = PercSpec {
+  modes: &GUN_MODES,
+  glide: 0.5,
+  glide_tau: 0.03,
+  noise: &GUN_NOISE,
+  ..PercSpec::EMPTY
+};
+// Machine gun: a regular burst of shots.
+const MG_RES: [Resonator; 3] = [
+  rz(250.0, 1.2, 0.0),
+  rz(1_200.0, 1.0, -3.0),
+  rz(4_000.0, 1.0, -6.0),
+];
+// The first shot's crack (also keeps the voice alive until the particle
+// envelope starts).
+const MG_CRACK: [PercNoise; 1] = [nz(800.0, 8_000.0, 10.0, 0.03)];
+const MACHINE_GUN: PercSpec = PercSpec {
+  noise: &MG_CRACK,
+  particles: Some(Particles {
+    rate: 12.0,
+    regular: 1.0,
+    hold: 0.8,
+    t60: 0.05,
+    scatter: 0.2,
+    grain: 0.02,
+    click: 0.3,
+    resonators: &MG_RES,
+    db: 16.0,
+    ..PARTICLES
+  }),
+  ..PercSpec::EMPTY
+};
+// Laser gun: a fast, driven downward zap.
+const LASERGUN: PercSpec = PercSpec {
+  tone: Some(PercTone {
+    from: 3_000.0,
+    to: 400.0,
+    glide: 0.05,
+    drive: 2.0,
+    hold: 0.1,
+    t60: 0.15,
+    ..TONE
+  }),
+  ..PercSpec::EMPTY
+};
+// Explosion: a gliding boom, a broadband blast and a long rumble.
+const BOOM_MODES: [PercMode; 2] = [m(40.0, 0.0, 1.0), m(65.0, -4.0, 0.8)];
+const EXPLOSION_NOISE: [PercNoise; 3] = [
+  PercNoise {
+    attack: 0.02,
+    hold: 0.2,
+    ..nz(40.0, 1_500.0, 20.0, 2.0)
+  },
+  nz(1_000.0, 8_000.0, 14.0, 0.1),
+  PercNoise {
+    delay: 0.1,
+    attack: 0.3,
+    ..nz(30.0, 300.0, 20.0, 3.0)
+  },
+];
+const EXPLOSION: PercSpec = PercSpec {
+  modes: &BOOM_MODES,
+  glide: 0.8,
+  glide_tau: 0.15,
+  noise: &EXPLOSION_NOISE,
+  ..PercSpec::EMPTY
+};
+// Horse gallop: four strides of three hoof clops.
+const GALLOP_MODES: [PercMode; 36] = {
+  const AT: [f32; 3] = [0.0, 0.07, 0.14];
+  const DB: [f32; 3] = [-4.0, -2.0, 0.0];
+  let mut out = [m(0.0, 0.0, 0.0); 36];
+  let mut k = 0;
+  while k < 12 {
+    let t = 0.36 * (k / 3) as f32 + AT[k % 3];
+    out[3 * k] = md(480.0, DB[k % 3], 0.05, t);
+    out[3 * k + 1] = md(1_050.0, DB[k % 3] - 8.0, 0.03, t);
+    out[3 * k + 2] = md(240.0, DB[k % 3] - 4.0, 0.06, t);
+    k += 1;
+  }
+  out
+};
+const HORSE_GALLOP: PercSpec = PercSpec {
+  modes: &GALLOP_MODES,
+  ..PercSpec::EMPTY
+};
+// Birds: a trilled, falling chirp.
+const BIRD: PercSpec = PercSpec {
+  tone: Some(PercTone {
+    from: 5_500.0,
+    to: 3_000.0,
+    glide: 0.03,
+    warble_hz: 28.0,
+    warble: 0.08,
+    rough: 0.2,
+    attack: 0.005,
+    hold: 0.06,
+    t60: 0.1,
+    ..TONE
+  }),
+  ..PercSpec::EMPTY
+};
+// Rain: random drops, each a short grain through broad resonances.
+const RAIN_RES: [Resonator; 3] = [
+  rz(1_200.0, 1.2, -8.0),
+  rz(3_000.0, 1.5, 0.0),
+  rz(7_000.0, 1.5, -2.0),
+];
+const RAIN: PercSpec = PercSpec {
+  particles: Some(Particles {
+    rate: 500.0,
+    attack: 0.4,
+    hold: 2.0,
+    t60: 1.0,
+    scatter: 0.9,
+    grain: 0.004,
+    resonators: &RAIN_RES,
+    db: 8.0,
+    ..PARTICLES
+  }),
+  ..PercSpec::EMPTY
+};
+// Thunder: a crack and a long, rolling rumble.
+const THUNDER_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 0.01,
+    ..nz(500.0, 6_000.0, 6.0, 0.3)
+  },
+  PercNoise {
+    delay: 0.05,
+    attack: 0.4,
+    hold: 0.3,
+    bursts: 3,
+    spacing: 0.45,
+    ..nz(30.0, 400.0, 16.0, 3.0)
+  },
+];
+const THUNDER: PercSpec = PercSpec {
+  noise: &THUNDER_NOISE,
+  ..PercSpec::EMPTY
+};
+// Wind: a swelling, falling whoosh.
+const WIND_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 0.8,
+    hold: 1.0,
+    ..nz(250.0, 1_500.0, 0.0, 1.5)
+  },
+  PercNoise {
+    delay: 0.2,
+    attack: 1.0,
+    hold: 0.6,
+    ..nz(1_200.0, 4_000.0, -12.0, 1.0)
+  },
+];
+const WIND: PercSpec = PercSpec {
+  noise: &WIND_NOISE,
+  ..PercSpec::EMPTY
+};
+// Seashore: a wave rolling in and drawing back.
+const SEA_NOISE: [PercNoise; 2] = [
+  PercNoise {
+    attack: 1.2,
+    hold: 0.6,
+    ..nz(100.0, 6_000.0, 0.0, 1.8)
+  },
+  PercNoise {
+    attack: 1.0,
+    hold: 0.8,
+    ..nz(60.0, 400.0, -6.0, 2.0)
+  },
+];
+const SEASHORE: PercSpec = PercSpec {
+  noise: &SEA_NOISE,
+  ..PercSpec::EMPTY
+};
+// Stream: babbling water, small bubbles each ringing one pitch.
+const STREAM_RES: [Resonator; 5] = [
+  rz(600.0, 25.0, 0.0),
+  rz(900.0, 25.0, 0.0),
+  rz(1_300.0, 25.0, 0.0),
+  rz(1_800.0, 25.0, -2.0),
+  rz(2_600.0, 25.0, -4.0),
+];
+const STREAM: PercSpec = PercSpec {
+  particles: Some(Particles {
+    rate: 250.0,
+    attack: 0.3,
+    hold: 2.0,
+    t60: 1.0,
+    scatter: 0.8,
+    groups: 5,
+    resonators: &STREAM_RES,
+    db: 36.0,
+    ..PARTICLES
+  }),
+  ..PercSpec::EMPTY
+};
+// Bubble: a single bubble's rising "bloop".
+const BUBBLE: PercSpec = PercSpec {
+  tone: Some(PercTone {
+    from: 350.0,
+    to: 1_100.0,
+    glide: 0.03,
+    attack: 0.002,
+    hold: 0.01,
+    t60: 0.06,
+    ..TONE
+  }),
+  ..PercSpec::EMPTY
+};
+
+fn sfx_kit(note: u8) -> Option<DrumPatch> {
+  Some(match note {
+    39..=46 => drum_patch(note - 12),
+    47 => perc(&FRET_NOISE, 2.31),
+    48 => perc(&CUT_UP, 2.97),
+    49 => perc(&CUT_DOWN, 3.06),
+    50 => perc(&BASS_SLAP, 0.651),
+    51 => perc(&KEY_CLICK, 2.7),
+    54 => perc(&PUNCH, 0.577),
+    55 => perc(&HEART_BEAT, 0.803),
+    56 => perc(&FOOTSTEP, 0.835),
+    57 => perc(&FOOTSTEP_2, 1.31),
+    58 => perc(&APPLAUSE, 0.988),
+    59 => perc(&DOOR_CREAK, 2.1),
+    60 => perc(&DOOR, 0.4),
+    61 => drum_patch(29),
+    62 => perc(&WIND_CHIMES, 0.278),
+    63 => perc(&CAR_ENGINE, 1.46),
+    64 => perc(&CAR_STOP, 0.196),
+    66 => perc(&CAR_CRASH, 0.088),
+    67 => perc(&SIREN, 0.252),
+    68 => perc(&TRAIN, 0.919),
+    69 => perc(&JETPLANE, 0.736),
+    70 => perc(&HELICOPTER, 1.3),
+    71 => perc(&STARSHIP, 0.22),
+    72 => perc(&GUN_SHOT, 0.176),
+    73 => perc(&MACHINE_GUN, 0.514),
+    74 => perc(&LASERGUN, 0.285),
+    75 => perc(&EXPLOSION, 0.114),
+    77 => perc(&HORSE_GALLOP, 1.08),
+    78 => perc(&BIRD, 0.45),
+    79 => perc(&RAIN, 0.64),
+    80 => perc(&THUNDER, 0.348),
+    81 => perc(&WIND, 1.3),
+    82 => perc(&SEASHORE, 0.6),
+    83 => perc(&STREAM, 0.917),
+    84 => perc(&BUBBLE, 0.963),
+    // 52 laughing, 53 screaming, 65 car pass, 76 dog; nothing outside
+    // 39–84.
+    _ => return None,
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1956,6 +3616,329 @@ mod tests {
         "ff only {:.1} dB brighter than pp",
         hard - soft
       );
+    }
+  }
+
+  mod kits {
+    use super::*;
+    use crate::synth::cymbal::Cymbal;
+    use crate::synth::perc::Perc;
+
+    const SR: f32 = 44_100.0;
+    const VELOCITY: f32 = 0.6;
+
+    /// Render a patch as the voice does (output × patch gain, × velocity
+    /// for percussion), stopping once the model goes idle. Returns the
+    /// samples and whether it went idle.
+    fn render(p: &DrumPatch, secs: f32) -> (Vec<f32>, bool) {
+      let n = (secs * SR) as usize;
+      let mut out = Vec::with_capacity(n);
+      match p.sound {
+        DrumSound::Perc(spec) => {
+          let mut m = Perc::new(spec, VELOCITY, 12_345, SR);
+          while out.len() < n {
+            m.update_level();
+            if m.is_silent() {
+              return (out, true);
+            }
+            out.extend((0..512).map(|_| m.tick() * p.gain * VELOCITY));
+          }
+        }
+        DrumSound::Cymbal(spec) => {
+          let mut c = Cymbal::new(spec, SR);
+          c.strike(VELOCITY, 0);
+          while out.len() < n {
+            c.cull();
+            if c.is_silent() {
+              return (out, true);
+            }
+            out.extend((0..512).map(|_| c.tick() * p.gain));
+          }
+        }
+      }
+      (out, false)
+    }
+
+    /// Loudest 200 ms RMS, dB.
+    fn loudness(p: &DrumPatch) -> f32 {
+      let (x, _) = render(p, 4.0);
+      let w = (0.2 * SR) as usize;
+      let step = (0.01 * SR) as usize;
+      let mut best = 0.0f32;
+      let mut a = 0;
+      loop {
+        let b = (a + w).min(x.len());
+        let p = x[a..b].iter().map(|v| v * v).sum::<f32>() / w as f32;
+        best = best.max(p);
+        if b == x.len() {
+          break;
+        }
+        a += step;
+      }
+      10.0 * best.max(1e-20).log10()
+    }
+
+    /// Keys a kit plays with a sound of its own (not Standard's).
+    fn own_keys(kit: u8) -> Vec<u8> {
+      (0..=127)
+        .filter(|&n| {
+          let own = match kit {
+            8 => room_kit(n),
+            16 => power_kit(n),
+            24 => electronic_kit(n),
+            25 => tr808_kit(n),
+            32 => jazz_drums(n),
+            40 => brush_kit(n),
+            48 => orchestra_kit(n),
+            56 => sfx_kit(n),
+            _ => None,
+          };
+          own.is_some()
+        })
+        .collect()
+    }
+
+    /// The Standard key a kit sound is level-matched to, or `None` for
+    /// sounds borrowed unchanged from Standard. SFX sounds sit about 4 dB
+    /// under the Standard snare.
+    fn reference(kit: u8, key: u8) -> Option<u8> {
+      match (kit, key) {
+        (48, 27..=30 | 39) | (56, 39..=46 | 61) => None,
+        (48, 41..=53) => Some(43),
+        (56, _) => Some(38),
+        _ => Some(key),
+      }
+    }
+
+    #[test]
+    fn programs_select_kits() {
+      assert_eq!(kit_number(0), 0);
+      assert_eq!(kit_number(7), 0);
+      assert_eq!(kit_number(8), 8);
+      assert_eq!(kit_number(25), 25);
+      for p in 26..=31 {
+        assert_eq!(kit_number(p), 25);
+      }
+      assert_eq!(kit_number(55), 48);
+      assert_eq!(kit_number(56), 56);
+      for p in 57..=127 {
+        assert_eq!(kit_number(p), 0);
+      }
+    }
+
+    #[test]
+    fn standard_kit_is_drum_patch() {
+      for note in 0..=127 {
+        let (a, b) = (kit_patch(0, note).unwrap(), drum_patch(note));
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "key {note}");
+      }
+    }
+
+    #[test]
+    fn kits_fall_through_to_standard() {
+      // Room has its own kick, snare and toms, but Standard's cymbals and
+      // Latin percussion.
+      for (kit, key) in [(8, 49), (8, 60), (25, 51), (40, 42), (48, 81)] {
+        let (a, b) = (kit_patch(kit, key).unwrap(), drum_patch(key));
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "kit {kit} key {key}");
+      }
+      // SFX has nothing outside its own keys.
+      assert!(kit_patch(56, 36).is_none());
+      assert!(kit_patch(56, 52).is_none());
+    }
+
+    #[test]
+    fn every_kit_sound_sounds_and_dies_away() {
+      for &(kit, name) in &KITS {
+        for key in 0..=127 {
+          let Some(p) = kit_patch(kit, key) else {
+            continue;
+          };
+          // Cymbals ring long; their decay is covered by `cymbals`.
+          let secs = if matches!(p.sound, DrumSound::Cymbal(_)) {
+            1.0
+          } else {
+            8.0
+          };
+          let (x, idle) = render(&p, secs);
+          assert!(x.iter().all(|v| v.is_finite()), "{name} {key}: not finite");
+          let peak = x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+          assert!(peak > 1e-3, "{name} {key}: silent (peak {peak})");
+          assert!(peak < 4.0, "{name} {key}: peak {peak}");
+          if matches!(p.sound, DrumSound::Perc(_)) {
+            assert!(idle, "{name} {key}: still sounding after 8 s");
+          }
+        }
+      }
+    }
+
+    #[test]
+    fn kits_differ_from_standard_on_their_signature_keys() {
+      let signature = [
+        (8, [36, 38, 45]),
+        (16, [36, 38, 41]),
+        (24, [36, 38, 48]),
+        (25, [36, 38, 42]),
+        (32, [36, 45, 50]),
+        (40, [38, 39, 40]),
+        (48, [36, 38, 47]),
+        (56, [55, 60, 72]),
+      ];
+      // Per 20 ms frame: level (dB re the loudest frame, floored at −60)
+      // and zero-crossing rate (a brightness proxy), over 0.5 s.
+      let print = |p: &DrumPatch| {
+        let (x, _) = render(p, 0.5);
+        let n = (0.02 * SR) as usize;
+        let frames: Vec<(f32, f32)> = (0..25)
+          .map(|k| {
+            let seg = x.get(k * n..((k + 1) * n).min(x.len())).unwrap_or(&[]);
+            let p = seg.iter().map(|v| v * v).sum::<f32>() / n as f32;
+            let zc = seg.windows(2).filter(|w| w[0] * w[1] < 0.0).count();
+            (10.0 * p.max(1e-20).log10(), zc as f32 + 1.0)
+          })
+          .collect();
+        let top = frames.iter().map(|f| f.0).fold(-200.0, f32::max);
+        frames
+          .into_iter()
+          .map(|(db, zc)| ((db - top).max(-60.0), zc))
+          .collect::<Vec<_>>()
+      };
+      for (kit, keys) in signature {
+        for key in keys {
+          let a = print(&kit_patch(kit, key).unwrap());
+          let b = print(&drum_patch(key));
+          // Mean level-envelope difference (dB) plus brightness difference
+          // (6 dB per octave of zero-crossing rate), in frames that sound.
+          let (mut sum, mut count) = (0.0, 0);
+          for (x, y) in a.iter().zip(&b) {
+            if x.0 > -60.0 || y.0 > -60.0 {
+              let bright = if x.0 > -40.0 && y.0 > -40.0 {
+                6.0 * (x.1 / y.1).log2().abs()
+              } else {
+                0.0
+              };
+              sum += (x.0 - y.0).abs() + bright;
+              count += 1;
+            }
+          }
+          let d = sum / count.max(1) as f32;
+          assert!(d > 3.0, "kit {kit} key {key} sounds like Standard ({d:.1})");
+        }
+      }
+    }
+
+    #[test]
+    fn kits_are_level_matched() {
+      let mut bad = Vec::new();
+      for &(kit, name) in &KITS[1..] {
+        for key in own_keys(kit) {
+          let Some(r) = reference(kit, key) else {
+            continue;
+          };
+          let p = kit_patch(kit, key).unwrap();
+          let target =
+            loudness(&drum_patch(r)) - if kit == 56 { 4.0 } else { 0.0 };
+          let got = loudness(&p);
+          let tol = if kit == 56 { 4.0 } else { 1.5 };
+          if (got - target).abs() > tol {
+            bad.push(format!(
+              "{name} {key}: {got:.1} dB vs {target:.1} (gain ×{:.3})",
+              p.gain * 10f32.powf((target - got) / 20.0)
+            ));
+          }
+        }
+      }
+      assert!(bad.is_empty(), "not level-matched:\n{}", bad.join("\n"));
+    }
+  }
+
+  mod tuning {
+    use crate::synth::cymbal::Cymbal;
+    use crate::synth::perc::Perc;
+
+    use super::*;
+
+    const SR: f32 = 44_100.0;
+
+    /// Spectral centroid (Hz) of `x` over 0..`hi` Hz by a coarse DFT.
+    fn centroid(x: &[f32], hi: f32) -> f32 {
+      let n = x.len();
+      let (mut num, mut den) = (0.0f32, 0.0f32);
+      let mut f = 20.0;
+      while f < hi {
+        let w = std::f32::consts::TAU * f / SR;
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (i, v) in x.iter().enumerate() {
+          let hann =
+            0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos();
+          re += v * hann * (w * i as f32).cos();
+          im += v * hann * (w * i as f32).sin();
+        }
+        let p = re * re + im * im;
+        num += f * p;
+        den += p;
+        f *= 1.02;
+      }
+      num / den
+    }
+
+    #[test]
+    fn perc_ratio_one_is_new() {
+      for key in [36, 38, 45, 54, 71, 79] {
+        let DrumSound::Perc(spec) = drum_patch(key).sound else {
+          unreachable!()
+        };
+        let mut a = Perc::new(spec, 0.5, 99, SR);
+        let mut b = Perc::new_tuned(spec, 0.5, 99, SR, 1.0);
+        for _ in 0..20_000 {
+          assert_eq!(a.tick().to_bits(), b.tick().to_bits(), "key {key}");
+        }
+      }
+    }
+
+    #[test]
+    fn cymbal_ratio_one_is_new() {
+      let DrumSound::Cymbal(spec) = drum_patch(49).sound else {
+        unreachable!()
+      };
+      let mut a = Cymbal::new(spec, SR);
+      let mut b = Cymbal::new_tuned(spec, SR, 1.0);
+      a.strike(0.5, 7);
+      b.strike(0.5, 7);
+      for _ in 0..20_000 {
+        assert_eq!(a.tick().to_bits(), b.tick().to_bits());
+      }
+    }
+
+    #[test]
+    fn tuning_a_tom_up_an_octave_doubles_its_pitch() {
+      let DrumSound::Perc(spec) = drum_patch(45).sound else {
+        unreachable!()
+      };
+      let render = |ratio: f32| {
+        let mut p = Perc::new_tuned(spec, 0.5, 1, SR, ratio);
+        // Skip the stick click and the pitch glide.
+        let x: Vec<f32> = (0..(0.25 * SR) as usize).map(|_| p.tick()).collect();
+        centroid(&x[(0.05 * SR) as usize..], 2_000.0)
+      };
+      let (lo, hi) = (render(1.0), render(2.0));
+      let r = hi / lo;
+      assert!((1.8..2.2).contains(&r), "centroid {lo:.0} → {hi:.0} Hz");
+    }
+
+    #[test]
+    fn tuning_a_cymbal_moves_its_spectrum() {
+      let DrumSound::Cymbal(spec) = drum_patch(49).sound else {
+        unreachable!()
+      };
+      let render = |ratio: f32| {
+        let mut c = Cymbal::new_tuned(spec, SR, ratio);
+        c.strike(0.5, 0);
+        let x: Vec<f32> = (0..(0.15 * SR) as usize).map(|_| c.tick()).collect();
+        centroid(&x[(0.05 * SR) as usize..], 16_000.0)
+      };
+      let (lo, hi) = (render(0.7), render(1.0));
+      assert!(hi > lo * 1.2, "centroid {lo:.0} → {hi:.0} Hz");
     }
   }
 }

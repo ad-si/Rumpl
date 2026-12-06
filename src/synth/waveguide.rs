@@ -280,6 +280,9 @@ pub struct Vibrato {
   ramp: f32,
   ramp_inc: f32,
   delay: u32,
+  /// Live rate and depth multipliers (vibrato rate/depth controllers).
+  rate: f32,
+  scale: f32,
 }
 
 impl Vibrato {
@@ -292,13 +295,21 @@ impl Vibrato {
       ramp: 0.0,
       ramp_inc: 1.0 / (0.3 * sr),
       delay: (delay * sr) as u32,
+      rate: 1.0,
+      scale: 1.0,
     }
+  }
+
+  /// Scale the vibrato's rate and built-in depth (1 = as specified).
+  pub fn set_scale(&mut self, rate: f32, depth: f32) {
+    self.rate = rate;
+    self.scale = depth;
   }
 
   /// Pitch factor deviation (add to 1); `extra` is added depth (mod wheel).
   #[inline]
   pub fn tick(&mut self, extra: f32) -> f32 {
-    self.phase += self.inc;
+    self.phase += self.inc * self.rate;
     if self.phase >= 1.0 {
       self.phase -= 1.0;
     }
@@ -307,7 +318,7 @@ impl Vibrato {
       return 0.0;
     }
     self.ramp = (self.ramp + self.ramp_inc).min(1.0);
-    (self.phase * TAU).sin() * (self.depth * self.ramp + extra)
+    (self.phase * TAU).sin() * (self.depth * self.ramp * self.scale + extra)
   }
 }
 

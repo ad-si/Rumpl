@@ -71,4 +71,27 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
 - Every channel feeds a shared stereo room reverb (8-line feedback delay
   network, RT60 ≈ 1.9 s). The send level is MIDI CC91 (default 40, as in
   GM2/GS); a file can set CC91 to 0 for a dry channel.
+- A chorus send bus (CC93, default 0) sits next to the reverb.
 - Output goes to `cpal` for `play` or `hound` for `render`.
+
+
+## MIDI support
+
+- Channel messages: note on/off with velocity and release velocity,
+  program change, pitch bend, channel and polyphonic pressure.
+- Controllers: bank select (0/32: GM2/XG drum banks switch a channel to
+  drums; other banks fall back to the GM sound), modulation (1), breath (2),
+  foot (4, hi-hat pedal on drum channels), portamento time/switch/control
+  (5/65/84), data entry and increment/decrement (6/38/96/97), volume (7),
+  pan (10), expression (11), sustain/sostenuto/soft pedals (64/66/67), sound
+  controllers 71–78 (resonance, release, attack, brightness, decay, vibrato
+  rate/depth/delay), reverb and chorus sends (91/93), all sound off, reset
+  all controllers, all notes off, omni (as all notes off), mono/poly
+  (120–127).
+- RPNs: pitch-bend range, fine and coarse tuning, modulation depth range.
+  GS/XG NRPNs: vibrato, cutoff/resonance, envelope, and per-key drum pitch,
+  level, pan, reverb and chorus send.
+- Drum kits by program change on a drum channel (GS/GM2 numbering).
+- SysEx: GM/GM2 System On, GS reset, XG System On; master volume, balance
+  and tuning (universal, GS and XG); GS key shift and rhythm-part
+  assignment; XG transpose and drum part mode.

@@ -30,22 +30,31 @@ instruments: build
 	@for key in $$(seq 27 87); do \
 		./target/release/rumpl demo drum:$$key examples/drums; \
 	done
+	@./target/release/rumpl demo features examples/features
 
 
 .PHONY: examples
 examples: build
 	@for mid in examples/instruments/*.mid examples/drums/*.mid \
+			examples/features/*.mid \
 			examples/songs/*.mid examples/songs/*.kar examples/songs/*.rmi; do \
 		[ -e "$$mid" ] || continue; \
 		out="$${mid%.*}.opus"; wav="$${mid%.*}.wav"; \
 		if ! ./target/release/rumpl render "$$mid" "$$wav" >/dev/null 2>&1; then \
 			echo "skip (render failed): $$mid"; continue; \
 		fi; \
-		ffmpeg -y -loglevel error -i "$$wav" -ac 1 -c:a libopus -b:a 64k "$$out" </dev/null; \
+		case "$$mid" in \
+			examples/features/*) opus="-ac 2 -b:a 96k";; \
+			*) opus="-ac 1 -b:a 64k";; \
+		esac; \
+		ffmpeg -y -loglevel error -i "$$wav" $$opus -c:a libopus "$$out" </dev/null; \
 		rm -f "$$wav"; \
 		echo "rendered $$mid → $$out"; \
 	done
 
+
+# Feature demos are encoded in stereo (panning, balance and chorus are part of
+# what they demonstrate); everything else in mono.
 
 # Render every instrument and drum demo and every example song with FluidSynth
 # for side-by-side comparison: `<file>.fluidsynth.opus` next to rumpl's
@@ -60,6 +69,7 @@ examples-fluidsynth:
 	@[ -f "$(SOUNDFONT)" ] \
 		|| { echo "SOUNDFONT not set or missing; enter the Nix dev shell"; exit 1; }
 	@for mid in examples/instruments/*.mid examples/drums/*.mid \
+			examples/features/*.mid \
 			examples/songs/*.mid examples/songs/*.kar; do \
 		[ -e "$$mid" ] || continue; \
 		out="$${mid%.*}.fluidsynth.opus"; wav="$${mid%.*}.fluidsynth.wav"; \
@@ -67,7 +77,11 @@ examples-fluidsynth:
 				>/dev/null 2>&1; then \
 			echo "skip (fluidsynth failed): $$mid"; continue; \
 		fi; \
-		ffmpeg -y -loglevel error -i "$$wav" -ac 1 -c:a libopus -b:a 64k "$$out" </dev/null; \
+		case "$$mid" in \
+			examples/features/*) opus="-ac 2 -b:a 96k";; \
+			*) opus="-ac 1 -b:a 64k";; \
+		esac; \
+		ffmpeg -y -loglevel error -i "$$wav" $$opus -c:a libopus "$$out" </dev/null; \
 		rm -f "$$wav"; \
 		echo "rendered $$mid → $$out"; \
 	done

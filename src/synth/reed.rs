@@ -104,6 +104,7 @@ pub struct FreeReed {
   trem_depth: f32,
   level: f32,
   norm: f32,
+  excite: f32,
 }
 
 #[inline]
@@ -165,7 +166,20 @@ impl FreeReed {
       trem_depth: spec.tremolo,
       level: spec.level,
       norm: 1.0 / mix.max(1e-6).sqrt(),
+      excite: 1.0,
     }
+  }
+
+  /// Live controls, once per block: vibrato rate and depth multipliers and
+  /// the bellows/breath pressure multiplier.
+  pub fn set_controls(&mut self, vib_rate: f32, vib_depth: f32, excite: f32) {
+    self.vib.set_scale(vib_rate, vib_depth);
+    self.excite = excite;
+  }
+
+  /// Scale the release time (release-time controllers).
+  pub fn scale_release(&mut self, k: f32) {
+    self.release *= k;
   }
 
   pub fn release(&mut self) {
@@ -189,7 +203,7 @@ impl FreeReed {
   /// the extra vibrato depth from the mod wheel.
   #[inline]
   pub fn tick(&mut self, bend: f32, wheel: f32) -> f32 {
-    let p = self.pressure.tick().max(0.0);
+    let p = self.pressure.tick().max(0.0) * self.excite;
     let sq = p.sqrt();
     let vib = self.vib.tick(wheel);
     let sr = self.sr;

@@ -321,6 +321,11 @@ impl Fx {
     }
   }
 
+  /// Scale the release time (release-time controllers), before `release`.
+  pub fn scale_release(&mut self, k: f32) {
+    self.release *= k;
+  }
+
   pub fn release(&mut self) {
     if !self.released {
       self.released = true;

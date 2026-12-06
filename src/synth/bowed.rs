@@ -99,6 +99,7 @@ pub struct Bowed {
   energy: f32,
   released: bool,
   sr: f32,
+  excite: f32,
 }
 
 impl Bowed {
@@ -185,7 +186,22 @@ impl Bowed {
       energy: 1.0,
       released: false,
       sr,
+      excite: 1.0,
     }
+  }
+
+  /// Live controls, once per block: vibrato rate and depth multipliers and
+  /// the excitation multiplier (bow speed / breath / bellows pressure).
+  pub fn set_controls(&mut self, vib_rate: f32, vib_depth: f32, excite: f32) {
+    for s in &mut self.strings {
+      s.vib.set_scale(vib_rate, vib_depth);
+    }
+    self.excite = excite;
+  }
+
+  /// Scale the time the bow takes to lift (release-time controllers).
+  pub fn scale_release(&mut self, k: f32) {
+    self.release *= k;
   }
 
   /// Lift the bow: speed and grip fade, and the strings ring on freely.
@@ -205,7 +221,7 @@ impl Bowed {
   /// the extra vibrato depth from the mod wheel.
   #[inline]
   pub fn tick(&mut self, bend: f32, wheel: f32) -> f32 {
-    let mut v = self.speed.tick();
+    let mut v = self.speed.tick() * self.excite;
     if self.trem_inc > 0.0 {
       // Bowed tremolo: rapid up/down strokes, each reversal a new attack.
       self.trem_phase += self.trem_inc;

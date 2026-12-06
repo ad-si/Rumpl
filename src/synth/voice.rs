@@ -1,11 +1,11 @@
 use crate::synth::bowed::Bowed;
-use crate::synth::channel::Channel;
+use crate::synth::channel::{Channel, sc_factor};
 use crate::synth::choir::Choir;
 use crate::synth::cymbal::Cymbal;
 use crate::synth::drums::{DrumPatch, DrumSound};
 use crate::synth::env::Env;
 use crate::synth::env::EnvSpec;
-use crate::synth::filter::Svf;
+use crate::synth::filter::{FilterMode, Svf};
 use crate::synth::fx::Fx;
 use crate::synth::modal::Modal;
 use crate::synth::osc::{FmOp, Osc, Wave};
@@ -32,6 +32,7 @@ struct OscState {
 #[derive(Clone, Debug)]
 struct LfoState {
   osc: Osc,
+  rate: f32,
   depth: f32,
   target: LfoTarget,
   delay_samples: u32,
@@ -362,9 +363,97 @@ pub struct Voice {
   pub velocity: f32,
   pub started_at: u64,
   pub released: bool,
+  /// Key is up but a pedal (sustain or sostenuto) keeps the note sounding.
   pub held_by_sustain: bool,
   pub patch_gain: f32,
   mod_phase: f32,
+  pub st: VoiceState,
+}
+
+/// Controller state of a voice beyond the note itself.
+#[derive(Clone, Debug)]
+pub struct VoiceState {
+  /// The key is still down.
+  pub key_down: bool,
+  /// Captured by the sostenuto pedal.
+  pub latched: bool,
+  /// Release-time multiplier taken at key-up (CC72 × release velocity).
+  pub rel_scale: f32,
+  /// Polyphonic key pressure 0..1.
+  pub pressure: f32,
+  /// Portamento: pitch offset (semitones) still to glide away, and the rate
+  /// it decays at (1/s).
+  pub glide: f32,
+  pub glide_rate: f32,
+  /// Smoothed live gain from pressure / breath (sustained voices).
+  live_gain: f32,
+  /// Brightness tone stage for voices without their own filter.
+  tone: Option<Box<Tone>>,
+  /// Per-voice effect-send multipliers (drum-instrument NRPNs).
+  pub reverb_send: f32,
+  pub chorus_send: f32,
+}
+
+impl Default for VoiceState {
+  fn default() -> Self {
+    Self {
+      key_down: true,
+      latched: false,
+      rel_scale: 1.0,
+      pressure: 0.0,
+      glide: 0.0,
+      glide_rate: 0.0,
+      live_gain: 1.0,
+      tone: None,
+      reverb_send: 1.0,
+      chorus_send: 1.0,
+    }
+  }
+}
+
+/// Live brightness for voices without a filter of their own (CC74, GS/XG
+/// NRPN cutoff): below centre a resonant low-pass closes down to ~280 Hz
+/// (CC71 sets its resonance), above it a high shelf lifts the top by up to
+/// ~9 dB from ~1.5 kHz. Stereo, applied to the voice's output.
+#[derive(Clone, Debug)]
+struct Tone {
+  lp: [Svf; 2],
+  hp: [Svf; 2],
+}
+
+impl Tone {
+  fn new(sr: f32) -> Self {
+    let lp = Svf::new(FilterMode::Low, sr, sr * 0.45, 0.707);
+    let hp = Svf::new(FilterMode::High, sr, 1_500.0, 0.707);
+    Self {
+      lp: [lp.clone(), lp],
+      hp: [hp.clone(), hp],
+    }
+  }
+
+  fn process(&mut self, buf: &mut [f32], brightness: u8, resonance: u8) {
+    let b = (brightness as f32 - 64.0) / 64.0;
+    let sr = self.lp[0].sr;
+    let (cutoff, res) = if b < 0.0 {
+      (
+        18_000.0 * 2f32.powf(6.0 * b),
+        0.707 * sc_factor(resonance, 2.0),
+      )
+    } else {
+      (sr * 0.45, 0.707)
+    };
+    let shelf = 1.8 * b.max(0.0) * 64.0 / 63.0;
+    for f in &mut self.lp {
+      f.set(cutoff, res);
+    }
+    for frame in buf.chunks_exact_mut(2) {
+      for (c, x) in frame.iter_mut().enumerate() {
+        let mut y = self.lp[c].tick(*x);
+        y += shelf * self.hp[c].tick(y);
+        *x = y;
+      }
+    }
+  }
 }
 
 impl Voice {
@@ -426,6 +515,7 @@ impl Voice {
       o.set_freq(spec.rate);
       LfoState {
         osc: o,
+        rate: spec.rate,
         depth: spec.depth,
         target: spec.target,
         delay_samples: (spec.delay * sr) as u32,
@@ -454,6 +544,7 @@ impl Voice {
       held_by_sustain: false,
       patch_gain: patch.gain,
       mod_phase: 0.0,
+      st: VoiceState::default(),
     }
   }
 
@@ -517,6 +608,7 @@ impl Voice {
       held_by_sustain: false,
       patch_gain: patch.gain,
       mod_phase: 0.0,
+      st: VoiceState::default(),
     }
   }
 
@@ -548,6 +640,7 @@ impl Voice {
       held_by_sustain: false,
       patch_gain: patch.gain,
       mod_phase: 0.0,
+      st: VoiceState::default(),
     }
   }
 
@@ -585,6 +678,7 @@ impl Voice {
       held_by_sustain: false,
       patch_gain: patch.gain,
       mod_phase: 0.0,
+      st: VoiceState::default(),
     }
   }
 
@@ -638,6 +732,7 @@ impl Voice {
       held_by_sustain: false,
       patch_gain: patch.gain,
       mod_phase: 0.0,
+      st: VoiceState::default(),
     }
   }
 
@@ -647,12 +742,13 @@ impl Voice {
     note: u8,
     velocity: f32,
     patch: &DrumPatch,
+    pitch: f32,
     started_at: u64,
   ) -> Self {
     let (group, pan) = (patch.group, patch.pan);
     let kind = match patch.sound {
       DrumSound::Cymbal(spec) => {
-        let mut c = Box::new(Cymbal::new(spec, sr));
+        let mut c = Box::new(Cymbal::new_tuned(spec, sr, pitch));
         c.strike(velocity, started_at);
         VoiceKind::Cymbal {
           model: c,
@@ -661,7 +757,7 @@ impl Voice {
         }
       }
       DrumSound::Perc(spec) => VoiceKind::Perc {
-        model: Box::new(Perc::new(spec, velocity, started_at, sr)),
+        model: Box::new(Perc::new_tuned(spec, velocity, started_at, sr, pitch)),
         group,
         pan,
       },
@@ -679,10 +775,12 @@ impl Voice {
       held_by_sustain: false,
       patch_gain: patch.gain,
       mod_phase: 0.0,
+      st: VoiceState::default(),
     }
   }
 
   pub fn note_off(&mut self, sustain_on: bool) {
+    self.st.key_down = false;
     if sustain_on {
       self.held_by_sustain = true;
       return;
@@ -690,7 +788,34 @@ impl Voice {
     self.release();
   }
 
+  /// Key released with a release-time multiplier (CC72 × release velocity);
+  /// `hold` keeps the note sounding (pedal).
+  pub fn key_up(&mut self, hold: bool, rel_scale: f32) {
+    self.st.rel_scale = rel_scale;
+    self.note_off(hold);
+  }
+
+  /// Start the portamento glide from `semitones` away (decaying at `rate`/s).
+  pub fn set_glide(&mut self, semitones: f32, rate: f32) {
+    self.st.glide = semitones;
+    self.st.glide_rate = rate;
+  }
+
   fn release(&mut self) {
+    let k = self.st.rel_scale;
+    if k != 1.0 {
+      self.env.scale_release(k, self.sr);
+      match &mut self.kind {
+        VoiceKind::Piano { model, .. } => model.scale_release(k),
+        VoiceKind::Modal { model, .. } => model.scale_release(k),
+        VoiceKind::Bowed { model, .. } => model.scale_release(k),
+        VoiceKind::Wind { model, .. } => model.scale_release(k),
+        VoiceKind::Choir { model, .. } => model.scale_release(k),
+        VoiceKind::Reed { model, .. } => model.scale_release(k),
+        VoiceKind::Fx(model) => model.scale_release(k),
+        _ => {}
+      }
+    }
     self.env.note_off();
     self.released = true;
     match &mut self.kind {
@@ -762,11 +887,111 @@ impl Voice {
     }
   }
 
+  /// Voices whose level follows pressure and breath: those that sustain
+  /// under the player's control.
+  fn is_sustained(&self) -> bool {
+    matches!(
+      self.kind,
+      VoiceKind::Tonal { .. }
+        | VoiceKind::Bowed { .. }
+        | VoiceKind::Wind { .. }
+        | VoiceKind::Choir { .. }
+        | VoiceKind::Reed { .. }
+    )
+  }
+
+  /// Whether the voice has its own brightness control (a tonal filter).
+  fn has_filter(&self) -> bool {
+    matches!(
+      self.kind,
+      VoiceKind::Tonal {
+        filter: Some(_),
+        ..
+      }
+    )
+  }
+
+  /// Target of the live gain: pressure lifts a sustained voice by up to
+  /// ~3 dB; the breath controller (once used) sets the level of winds and
+  /// free reeds.
+  fn live_gain_target(&self, channel: &Channel) -> f32 {
+    if !self.is_sustained() {
+      return 1.0;
+    }
+    let p = channel.pressure.max(self.st.pressure);
+    let mut g = 1.0 + 0.4 * p;
+    if let (Some(b), VoiceKind::Wind { .. } | VoiceKind::Reed { .. }) =
+      (channel.breath, &self.kind)
+    {
+      g *= b;
+    }
+    g
+  }
+
+  /// Whether `post` has anything to do this block.
+  pub fn needs_post(&self, channel: &Channel) -> bool {
+    self.st.tone.is_some()
+      || (!self.has_filter() && channel.brightness != 64)
+      || self.st.live_gain != 1.0
+      || self.live_gain_target(channel) != 1.0
+  }
+
+  /// Per-voice processing after `render_add` into the voice's own buffer:
+  /// the brightness stage and the live (pressure / breath) gain.
+  pub fn post(&mut self, buf: &mut [f32], channel: &Channel) {
+    if !self.has_filter()
+      && (self.st.tone.is_some() || channel.brightness != 64)
+    {
+      self
+        .st
+        .tone
+        .get_or_insert_with(|| Box::new(Tone::new(self.sr)))
+        .process(buf, channel.brightness, channel.resonance);
+    }
+    let target = self.live_gain_target(channel);
+    let from = self.st.live_gain;
+    if from != 1.0 || target != 1.0 {
+      // Ramp over the block so controller steps don't click.
+      let n = (buf.len() / 2).max(1) as f32;
+      for (i, frame) in buf.chunks_exact_mut(2).enumerate() {
+        let g = from + (target - from) * (i + 1) as f32 / n;
+        frame[0] *= g;
+        frame[1] *= g;
+      }
+      self.st.live_gain = target;
+    }
+  }
+
   pub fn render_add(&mut self, out: &mut [f32], channel: &Channel) {
     let frames = out.len() / 2;
     let chan_gain = channel.gain();
     let total_gain = self.patch_gain * self.velocity * chan_gain;
     let (gl, gr) = equal_power_pan(channel.pan);
+
+    // Pitch: bend + tuning + what is left of the portamento glide.
+    let pitch = channel.bend_semitones() + self.st.glide;
+    if self.st.glide != 0.0 {
+      self.st.glide *= (-self.st.glide_rate * frames as f32 / self.sr).exp();
+      if self.st.glide.abs() < 1e-3 {
+        self.st.glide = 0.0;
+      }
+    }
+    // Vibrato: mod wheel + pressure (scaled by the modulation depth range)
+    // and the vibrato rate/depth sound controllers; depth above centre also
+    // adds up to ~25 cents of vibrato to voices that have none of their own.
+    let pressure = channel.pressure.max(self.st.pressure);
+    let modulation = channel.modulation(pressure);
+    let vib_rate = sc_factor(channel.vibrato_rate, 1.5);
+    let vd = channel.vibrato_depth as f32;
+    let vib_depth = if vd <= 64.0 {
+      vd / 64.0
+    } else {
+      1.0 + 3.0 * (vd - 64.0) / 63.0
+    };
+    let vib_extra = (vd - 64.0).max(0.0) / 63.0 * VIBRATO_EXTRA;
+    let wheel = modulation * MOD_WHEEL_VIBRATO + vib_extra;
+    // Excitation: pressure (and the breath controller) blow or bow harder.
+    let breath_excite = channel.breath.map_or(1.0, |b| 0.92 + 0.08 * b);
 
     match &mut self.kind {
       VoiceKind::Tonal {
@@ -776,8 +1001,26 @@ impl Voice {
         lfo,
         drive,
       } => {
-        let base_freq = midi_to_hz(self.note as f32 + channel.bend_semitones());
-        let mod_wheel = channel.mod_wheel;
+        let base_freq = midi_to_hz(self.note as f32 + pitch);
+        let mod_wheel = modulation;
+        // Brightness (CC74) and pressure move the filter; resonance (CC71)
+        // scales its Q. High-pass filters move the other way.
+        let mut bright = sc_factor(channel.brightness, 3.0);
+        if pressure > 0.0 {
+          bright *= 2f32.powf(pressure);
+        }
+        let res_scale = sc_factor(channel.resonance, 2.0);
+        if let Some(fs) = filter.as_ref()
+          && fs.svf.mode == FilterMode::High
+        {
+          bright = 1.0 / bright;
+        }
+        if let Some(l) = lfo.as_mut()
+          && l.target == LfoTarget::Pitch
+        {
+          l.osc.set_freq(l.rate * vib_rate);
+        }
+        let vib_extra_oct = vib_extra / std::f32::consts::LN_2;
         for i in 0..frames {
           // LFO / mod-wheel modulations
           let (pitch_mod, filter_mod, amp_mod) = if let Some(l) = lfo.as_mut() {
@@ -790,17 +1033,21 @@ impl Voice {
             };
             let s = l.osc.tick() * ramp;
             match l.target {
-              LfoTarget::Pitch => (s * (l.depth + mod_wheel * 0.05), 0.0, 0.0),
+              LfoTarget::Pitch => (
+                s * (l.depth * vib_depth + mod_wheel * 0.05 + vib_extra_oct),
+                0.0,
+                0.0,
+              ),
               LfoTarget::Filter => (0.0, s * l.depth, 0.0),
               LfoTarget::Amp => (0.0, 0.0, s * l.depth),
             }
-          } else if mod_wheel > 0.0 {
-            self.mod_phase += 5.0 / self.sr;
+          } else if mod_wheel > 0.0 || vib_extra_oct > 0.0 {
+            self.mod_phase += 5.0 * vib_rate / self.sr;
             if self.mod_phase >= 1.0 {
               self.mod_phase -= 1.0;
             }
-            let pm =
-              (self.mod_phase * std::f32::consts::TAU).sin() * mod_wheel * 0.03;
+            let pm = (self.mod_phase * std::f32::consts::TAU).sin()
+              * (mod_wheel * 0.03 + vib_extra_oct);
             (pm, 0.0, 0.0)
           } else {
             (0.0, 0.0, 0.0)
@@ -835,9 +1082,9 @@ impl Voice {
 
           if let Some(fs) = filter.as_mut() {
             let env_offset = env * fs.env_amount * 4_000.0;
-            let cutoff = (fs.base_cutoff + env_offset + filter_mod)
+            let cutoff = ((fs.base_cutoff + env_offset + filter_mod) * bright)
               .clamp(40.0, self.sr * 0.45);
-            fs.svf.set(cutoff, fs.res);
+            fs.svf.set(cutoff, fs.res * res_scale);
             sample = fs.svf.tick(sample);
           }
 
@@ -861,7 +1108,7 @@ impl Voice {
         };
         // Pitch bend retunes the delay lines (once per block, like the
         // oscillator voices).
-        let bend = 2f32.powf((channel.bend_semitones() - *bend0) / 12.0);
+        let bend = 2f32.powf((pitch - *bend0) / 12.0);
         for s in strings.iter_mut() {
           s.set_bend(bend);
         }
@@ -887,7 +1134,7 @@ impl Voice {
       VoiceKind::Piano { model: p, bend0 } => {
         // Spread the keyboard across the stereo field around the channel pan.
         let (gl, gr) = equal_power_pan(channel.pan + 0.35 * p.key_pan());
-        p.set_bend(2f32.powf((channel.bend_semitones() - *bend0) / 12.0));
+        p.set_bend(2f32.powf((pitch - *bend0) / 12.0));
         p.cull();
         for i in 0..frames {
           let v = p.tick() * total_gain;
@@ -896,7 +1143,7 @@ impl Voice {
         }
       }
       VoiceKind::Modal { model: m, bend0 } => {
-        m.set_bend(2f32.powf((channel.bend_semitones() - *bend0) / 12.0));
+        m.set_bend(2f32.powf((pitch - *bend0) / 12.0));
         m.update_level();
         for i in 0..frames {
           let v = m.tick() * total_gain;
@@ -905,8 +1152,8 @@ impl Voice {
         }
       }
       VoiceKind::Bowed { model, filter } => {
-        let bend = 2f32.powf(channel.bend_semitones() / 12.0);
-        let wheel = channel.mod_wheel * MOD_WHEEL_VIBRATO;
+        let bend = 2f32.powf(pitch / 12.0);
+        model.set_controls(vib_rate, vib_depth, 1.0 + 0.25 * pressure);
         for i in 0..frames {
           let mut v = model.tick(bend, wheel);
           if let Some(f) = filter.as_mut() {
@@ -918,8 +1165,13 @@ impl Voice {
         }
       }
       VoiceKind::Wind { model, filter } => {
-        let bend = 2f32.powf(channel.bend_semitones() / 12.0);
-        let wheel = channel.mod_wheel * MOD_WHEEL_VIBRATO;
+        let bend = 2f32.powf(pitch / 12.0);
+        // Gently: the saxes overblow if pushed much past their breath.
+        model.set_controls(
+          vib_rate,
+          vib_depth,
+          breath_excite * (1.0 + 0.05 * pressure),
+        );
         for i in 0..frames {
           let mut v = model.tick(bend, wheel);
           if let Some(f) = filter.as_mut() {
@@ -931,8 +1183,8 @@ impl Voice {
         }
       }
       VoiceKind::Choir { model, filter } => {
-        let bend = 2f32.powf(channel.bend_semitones() / 12.0);
-        let wheel = channel.mod_wheel * MOD_WHEEL_VIBRATO;
+        let bend = 2f32.powf(pitch / 12.0);
+        model.set_controls(vib_rate, vib_depth);
         for i in 0..frames {
           let mut v = model.tick(bend, wheel);
           if let Some(f) = filter.as_mut() {
@@ -944,8 +1196,12 @@ impl Voice {
         }
       }
       VoiceKind::Reed { model, filter } => {
-        let bend = 2f32.powf(channel.bend_semitones() / 12.0);
-        let wheel = channel.mod_wheel * MOD_WHEEL_VIBRATO;
+        let bend = 2f32.powf(pitch / 12.0);
+        model.set_controls(
+          vib_rate,
+          vib_depth,
+          breath_excite * (1.0 + 0.3 * pressure),
+        );
         for i in 0..frames {
           let mut v = model.tick(bend, wheel);
           if let Some(f) = filter.as_mut() {
@@ -994,6 +1250,10 @@ const MF_VELOCITY: f32 = 80.0 / 127.0;
 /// Extra vibrato depth (fractional pitch) at full mod wheel for the
 /// waveguide voices — about 30 cents.
 const MOD_WHEEL_VIBRATO: f32 = 0.018;
+
+/// Vibrato added at full vibrato depth (CC77 = 127) beyond scaling the
+/// voice's own (fractional pitch, ~25 cents).
+const VIBRATO_EXTRA: f32 = 0.0145;
 
 fn filter_state(patch: &Patch, note: u8, sr: f32) -> Option<FilterState> {
   patch.filter.map(|fs| {

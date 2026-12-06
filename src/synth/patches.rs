@@ -2856,7 +2856,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod sound_tests {
+pub(crate) mod sound_tests {
   use crate::synth::Synth;
 
   const SR: f32 = 44_100.0;
@@ -3027,7 +3027,7 @@ mod sound_tests {
   }
 
   /// Fundamental by autocorrelation near `f` (parabolic peak refinement).
-  fn pitch_near(x: &[f32], f: f32) -> f32 {
+  pub(crate) fn pitch_near(x: &[f32], f: f32) -> f32 {
     let p = SR / f;
     let (lo, hi) = ((p * 0.8) as usize, (p * 1.25) as usize + 2);
     let n = x.len() - hi;
@@ -3046,7 +3046,7 @@ mod sound_tests {
   }
 
   /// Level (dB re the strongest) of harmonics 1..=k of `f` in `x`.
-  fn harmonics_db(x: &[f32], f: f32, k: usize) -> Vec<f32> {
+  pub(crate) fn harmonics_db(x: &[f32], f: f32, k: usize) -> Vec<f32> {
     let mags: Vec<f32> = (1..=k)
       .map(|h| {
         let w = std::f32::consts::TAU * f * h as f32 / SR;

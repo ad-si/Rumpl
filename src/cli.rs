@@ -36,13 +36,14 @@ pub enum Cmd {
   /// List all available General MIDI instruments.
   Instruments,
   /// Write an idiomatic demo phrase for a single GM program, or the GM drum
-  /// kit, to a MIDI file.
+  /// kit, to a MIDI file — or the MIDI feature demos to a directory.
   Demo {
-    /// GM program number (0..127), `drums` for the channel-10 drum kit, or
-    /// `drum:<key>` (27..87) for a single percussion sound
+    /// GM program number (0..127), `drums` for the channel-10 drum kit,
+    /// `drum:<key>` (27..87) for a single percussion sound, or `features` for
+    /// one demo per MIDI feature (`out` is then a directory)
     #[arg(value_parser = parse_demo_target)]
     program: DemoTarget,
-    /// Output .mid file, or a directory to name the file automatically
+    /// Output .mid file, or a directory to name the file(s) automatically
     out: PathBuf,
   },
   /// Render a MIDI file to a 16-bit stereo WAV.
@@ -71,11 +72,15 @@ pub enum DemoTarget {
   Program(u8),
   Drums,
   DrumSound(u8),
+  Features,
 }
 
 fn parse_demo_target(s: &str) -> Result<DemoTarget, String> {
   if s.eq_ignore_ascii_case("drums") {
     return Ok(DemoTarget::Drums);
+  }
+  if s.eq_ignore_ascii_case("features") {
+    return Ok(DemoTarget::Features);
   }
   if let Some(key) = s.strip_prefix("drum:") {
     let keys = rumpl::synth::drums::DRUM_KEYS;
@@ -91,7 +96,7 @@ fn parse_demo_target(s: &str) -> Result<DemoTarget, String> {
   match s.parse::<u8>() {
     Ok(p) if p < 128 => Ok(DemoTarget::Program(p)),
     _ => Err(format!(
-      "expected a GM program number (0..127), `drums` or `drum:<key>`, got `{s}`"
+      "expected a GM program number (0..127), `drums`, `drum:<key>` or `features`, got `{s}`"
     )),
   }
 }

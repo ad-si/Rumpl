@@ -360,6 +360,11 @@ impl Piano {
   }
 
   /// Drop the dampers onto the strings (key released, sustain pedal up).
+  /// Scale the damper time (release-time controllers), before `damp`.
+  pub fn scale_release(&mut self, k: f32) {
+    self.damper_time *= k;
+  }
+
   pub fn damp(&mut self) {
     if self.damped || self.key > HIGHEST_DAMPED_KEY {
       return;

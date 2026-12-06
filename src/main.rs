@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 use rumpl::synth::drums::gm_drum_name;
 use rumpl::synth::patches::gm_program_name;
-use rumpl::{demo, midi, output};
+use rumpl::{demo, features, midi, output};
 
 fn main() -> Result<()> {
   let args = cli::Cli::parse();
@@ -50,6 +50,11 @@ fn main() -> Result<()> {
         };
         demo::write_drum_demo_midi(&out)?;
         eprintln!("wrote demo of the drum kit → {}", out.display());
+      }
+      cli::DemoTarget::Features => {
+        for path in features::write_all(&out)? {
+          eprintln!("wrote {}", path.display());
+        }
       }
       cli::DemoTarget::DrumSound(key) => {
         let out = if out.is_dir() {

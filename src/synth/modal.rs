@@ -158,6 +158,11 @@ impl Modal {
   }
 
   /// Key released: apply the damper, if the instrument has one.
+  /// Scale the damper T60 (release-time controllers), before `damp`.
+  pub fn scale_release(&mut self, k: f32) {
+    self.damper_t60 *= k;
+  }
+
   pub fn damp(&mut self) {
     if self.damped || self.damper_t60 <= 0.0 {
       return;

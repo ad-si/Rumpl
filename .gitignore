@@ -12,11 +12,17 @@
 /examples/drums/*
 !/examples/drums/*.mid
 !/examples/drums/*.opus
+!/examples/features/
+/examples/features/*
+!/examples/features/*.mid
+!/examples/features/*.opus
 # FluidSynth comparison renders (`make examples-fluidsynth`) stay local.
 /examples/instruments/*.fluidsynth.opus
 /examples/drums/*.fluidsynth.opus
+/examples/features/*.fluidsynth.opus
 !/examples/instruments/readme.md
 !/examples/drums/readme.md
+!/examples/features/readme.md
 /target
 Cargo.lock.bak
 .direnv

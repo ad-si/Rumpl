@@ -3,11 +3,44 @@ use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 
 #[derive(Clone, Debug)]
 pub enum Event {
-  NoteOn { channel: u8, note: u8, velocity: u8 },
-  NoteOff { channel: u8, note: u8 },
-  Cc { channel: u8, cc: u8, value: u8 },
-  Program { channel: u8, program: u8 },
-  PitchBend { channel: u8, bend: f32 },
+  NoteOn {
+    channel: u8,
+    note: u8,
+    velocity: u8,
+  },
+  /// `velocity` is the release velocity (64 when the file sends none).
+  NoteOff {
+    channel: u8,
+    note: u8,
+    velocity: u8,
+  },
+  Cc {
+    channel: u8,
+    cc: u8,
+    value: u8,
+  },
+  Program {
+    channel: u8,
+    program: u8,
+  },
+  PitchBend {
+    channel: u8,
+    bend: f32,
+  },
+  /// Channel pressure (aftertouch), 0..127.
+  ChannelPressure {
+    channel: u8,
+    value: u8,
+  },
+  /// Polyphonic key pressure, 0..127.
+  PolyPressure {
+    channel: u8,
+    note: u8,
+    value: u8,
+  },
+  /// A complete system-exclusive message, without the leading 0xF0 and the
+  /// trailing 0xF7.
+  SysEx(Vec<u8>),
   EndOfTrack,
 }
 
@@ -129,10 +162,12 @@ pub fn analyze(bytes: &[u8]) -> Result<FileInfo> {
       Event::NoteOn { channel, .. }
       | Event::NoteOff { channel, .. }
       | Event::Cc { channel, .. }
-      | Event::PitchBend { channel, .. } => {
+      | Event::PitchBend { channel, .. }
+      | Event::ChannelPressure { channel, .. }
+      | Event::PolyPressure { channel, .. } => {
         seen[channel as usize] = true;
       }
-      Event::EndOfTrack => {}
+      Event::SysEx(_) | Event::EndOfTrack => {}
     }
   }
 
@@ -155,6 +190,27 @@ pub fn analyze(bytes: &[u8]) -> Result<FileInfo> {
     note_count: notes.iter().sum(),
     channels,
   })
+}
+
+/// Append a SysEx packet to `buf`; emit the message once it is terminated by
+/// 0xF7, otherwise return it to wait for continuation packets.
+fn push_sysex(
+  events: &mut Vec<(u32, Event)>,
+  tick: u32,
+  mut buf: Vec<u8>,
+  data: &[u8],
+) -> Option<Vec<u8>> {
+  match data.split_last() {
+    Some((0xF7, body)) => {
+      buf.extend_from_slice(body);
+      events.push((tick, Event::SysEx(buf)));
+      None
+    }
+    _ => {
+      buf.extend_from_slice(data);
+      Some(buf)
+    }
+  }
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Sequence> {
@@ -217,9 +273,22 @@ pub fn parse(bytes: &[u8]) -> Result<Sequence> {
   let mut events: Vec<(u32, Event)> = Vec::new();
   for track in smf.tracks.iter() {
     let mut tick: u32 = 0;
+    // A system-exclusive message split into an F0 packet and F7 (escape)
+    // continuation packets, still waiting for its terminating 0xF7.
+    let mut sysex: Option<Vec<u8>> = None;
     for ev in track.iter() {
       tick = tick.saturating_add(ev.delta.as_int());
       match ev.kind {
+        TrackEventKind::SysEx(data) => {
+          sysex = push_sysex(&mut events, tick, Vec::new(), data);
+        }
+        TrackEventKind::Escape(data) => {
+          // Only a continuation of a pending message is SysEx; a lone escape
+          // packet carries arbitrary bytes (e.g. real-time messages).
+          if let Some(buf) = sysex.take() {
+            sysex = push_sysex(&mut events, tick, buf, data);
+          }
+        }
         TrackEventKind::Midi { channel, message } => {
           let ch = channel.as_int();
           match message {
@@ -231,11 +300,32 @@ pub fn parse(bytes: &[u8]) -> Result<Sequence> {
                 velocity: vel.as_int(),
               },
             )),
-            MidiMessage::NoteOff { key, vel: _ } => events.push((
+            MidiMessage::NoteOff { key, vel } => events.push((
               tick,
               Event::NoteOff {
                 channel: ch,
                 note: key.as_int(),
+                // Many files send 0 as "no release velocity"; the spec's
+                // default is 64.
+                velocity: match vel.as_int() {
+                  0 => 64,
+                  v => v,
+                },
+              },
+            )),
+            MidiMessage::ChannelAftertouch { vel } => events.push((
+              tick,
+              Event::ChannelPressure {
+                channel: ch,
+                value: vel.as_int(),
+              },
+            )),
+            MidiMessage::Aftertouch { key, vel } => events.push((
+              tick,
+              Event::PolyPressure {
+                channel: ch,
+                note: key.as_int(),
+                value: vel.as_int(),
               },
             )),
             MidiMessage::Controller { controller, value } => events.push((
@@ -264,7 +354,6 @@ pub fn parse(bytes: &[u8]) -> Result<Sequence> {
                 },
               ));
             }
-            _ => {}
           }
         }
         TrackEventKind::Meta(MetaMessage::EndOfTrack) => {
@@ -346,6 +435,60 @@ mod tests {
     bytes.extend_from_slice(&(tr.len() as u32).to_be_bytes());
     bytes.extend(tr);
     bytes
+  }
+
+  /// One-track Format-0 file from raw track bytes (end-of-track appended).
+  fn smf(track: &[u8]) -> Vec<u8> {
+    let mut tr = track.to_vec();
+    tr.extend_from_slice(&[0x00, 0xFF, 0x2F, 0x00]);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"MThd");
+    bytes.extend_from_slice(&6u32.to_be_bytes());
+    bytes.extend_from_slice(&0u16.to_be_bytes());
+    bytes.extend_from_slice(&1u16.to_be_bytes());
+    bytes.extend_from_slice(&480u16.to_be_bytes());
+    bytes.extend_from_slice(b"MTrk");
+    bytes.extend_from_slice(&(tr.len() as u32).to_be_bytes());
+    bytes.extend(tr);
+    bytes
+  }
+
+  #[test]
+  fn parses_sysex_pressure_and_release_velocity() {
+    let seq = parse(&smf(&[
+      // GM System On as one packet.
+      0x00, 0xF0, 0x05, 0x7E, 0x7F, 0x09, 0x01, 0xF7,
+      // GS reset split into an F0 packet and an F7 continuation.
+      0x00, 0xF0, 0x04, 0x41, 0x10, 0x42, 0x12, 0x00, 0xF7, 0x06, 0x40, 0x00,
+      0x7F, 0x00, 0x41, 0xF7, 0x00, 0xD3, 0x50, // channel pressure
+      0x00, 0xA3, 60, 0x20, // poly pressure
+      0x00, 0x83, 60, 0x00, // note-off, release velocity 0 → 64
+      0x00, 0x83, 61, 0x70, // note-off, release velocity 112
+    ]))
+    .expect("parse");
+    let ev: Vec<&Event> = seq.events.iter().map(|e| &e.event).collect();
+    assert!(matches!(ev[0], Event::SysEx(d) if d == &[0x7E, 0x7F, 0x09, 0x01]));
+    assert!(matches!(
+      ev[1],
+      Event::SysEx(d) if d == &[0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7F, 0x00, 0x41]
+    ));
+    assert!(matches!(
+      ev[2],
+      Event::ChannelPressure {
+        channel: 3,
+        value: 0x50
+      }
+    ));
+    assert!(matches!(
+      ev[3],
+      Event::PolyPressure {
+        channel: 3,
+        note: 60,
+        value: 0x20
+      }
+    ));
+    assert!(matches!(ev[4], Event::NoteOff { velocity: 64, .. }));
+    assert!(matches!(ev[5], Event::NoteOff { velocity: 0x70, .. }));
   }
 
   #[test]

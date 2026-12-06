@@ -266,6 +266,27 @@ fn rotor(r: f32, f: f32, sr: f32) -> (f32, f32) {
 impl Cymbal {
   /// A silent cymbal; call `strike` to play it.
   pub fn new(spec: &CymbalSpec, sr: f32) -> Self {
+    Self::new_tuned(spec, sr, 1.0)
+  }
+
+  /// `new` with the whole cymbal scaled in frequency by `ratio` (a smaller
+  /// or larger plate): mode range and spacing, the level/onset bands, the
+  /// ring-time corner, stick brightness and the noise corner. Per-note drum
+  /// tuning (GS/XG "drum instrument pitch coarse"). `ratio` = 1 is exactly
+  /// `new`.
+  pub fn new_tuned(spec: &CymbalSpec, sr: f32, ratio: f32) -> Self {
+    let mut tuned = *spec;
+    if ratio != 1.0 {
+      tuned.lo *= ratio;
+      tuned.hi *= ratio;
+      tuned.density /= ratio;
+      tuned.ring_corner *= ratio;
+      tuned.brightness *= ratio;
+      tuned.noise_hz = (spec.noise_hz * ratio).min(sr * 0.45);
+    }
+    let spec = &tuned;
+    // The band table is in the untuned cymbal's frequencies.
+    let shape = |hz: f32| shape(spec.bands, hz / ratio);
     let hi = spec.hi.min(MAX_MODE_HZ).min(sr * 0.45);
     let slot = 100.0 / spec.density;
     let count = ((hi - spec.lo) / slot).max(0.0) as usize;
@@ -275,7 +296,7 @@ impl Cymbal {
     let mut modes = Vec::with_capacity(count);
     for k in 0..count {
       let f = spec.lo + (k as f32 + rng.next()) * slot;
-      let (db, bloom, tau) = shape(spec.bands, f);
+      let (db, bloom, tau) = shape(f);
       let amp = 10f32.powf((db + spec.scatter_db * rng.bell()) / 20.0);
       let r = t60_coef(ring_t60(f) * (1.0 + RING_SCATTER * rng.bell()), sr);
       // The plate isn't perfectly round, so each mode is a split pair that
@@ -312,7 +333,7 @@ impl Cymbal {
         .sum();
       let bp = [Biquad::bandpass(hz, FLOOR_Q, sr); FLOOR_ORDER];
       let unit = noise_power(&bp[0], sr);
-      let (_, bloom, tau) = shape(spec.bands, hz);
+      let (_, bloom, tau) = shape(hz);
       let r = t60_coef(ring_t60(hz), sr);
       floor.push(FloorBand {
         hz,

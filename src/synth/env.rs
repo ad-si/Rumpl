@@ -73,6 +73,14 @@ impl Env {
     self.stage = Stage::Attack;
   }
 
+  /// Scale the release time (release-time controllers), before `note_off`.
+  pub fn scale_release(&mut self, k: f32, sr: f32) {
+    if k != 1.0 {
+      self.spec.release *= k;
+      self.r_coef = exp_coef(self.spec.release, sr);
+    }
+  }
+
   pub fn note_off(&mut self) {
     if self.stage != Stage::Idle {
       self.stage = Stage::Release;
