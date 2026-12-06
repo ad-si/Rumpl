@@ -17,7 +17,7 @@
 //! To use it as a library without the CLI dependencies:
 //!
 //! ```toml
-//! rumpl = { version = "0.2", default-features = false, features = ["play"] }
+//! rumpl = { version = "0.3", default-features = false, features = ["play"] }
 //! ```
 //!
 //! ```no_run

@@ -24,7 +24,13 @@ cargo install --path .
 rumpl play   file.mid               # real-time playback
 rumpl render file.mid               # render to file.wav alongside the input
 rumpl render file.mid out.wav       # offline render to 44.1 kHz / 16-bit stereo WAV
+rumpl info   file.mid               # format, length, tempos and voices
+rumpl instruments                   # list the 128 GM programs
+rumpl demo   <target> <out>         # write a demo MIDI file (see `rumpl demo --help`)
 ```
+
+Input files can be Standard MIDI Files of format 0, 1 or 2
+(metrical or SMPTE timing), or RIFF-wrapped RMID (`.rmi`) files.
 
 Flags:
 
@@ -39,7 +45,7 @@ Flags:
 Disable the default features to skip the CLI dependencies:
 
 ```toml
-rumpl = { version = "0.2", default-features = false, features = ["play"] }
+rumpl = { version = "0.3", default-features = false, features = ["play"] }
 ```
 
 ```rust
