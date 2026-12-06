@@ -42,6 +42,7 @@ pub struct Channel {
   pub mod_wheel: f32,  // CC1 0..1
   pub reverb: f32,     // CC91 reverb send 0..1
   pub chorus: f32,     // CC93 chorus send 0..1
+  pub delay: f32,      // CC94 delay / variation send 0..1
   pub sustain: bool,   // CC64
   pub sostenuto: bool, // CC66
   pub soft: bool,      // CC67
@@ -115,6 +116,7 @@ impl Channel {
       // GM2 / GS default reverb send.
       reverb: 40.0 / 127.0,
       chorus: 0.0,
+      delay: 0.0,
       sustain: false,
       sostenuto: false,
       soft: false,

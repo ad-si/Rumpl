@@ -3,6 +3,7 @@ pub mod channel;
 pub mod choir;
 pub mod chorus;
 pub mod cymbal;
+pub mod delay;
 pub mod drums;
 pub mod env;
 pub mod filter;
@@ -15,15 +16,19 @@ pub mod perc;
 pub mod piano;
 pub mod reed;
 pub mod reverb;
+pub mod sysfx;
 pub mod voice;
 pub mod waveguide;
 pub mod wind;
+pub mod xg_tables;
 
 use channel::{Channel, Param, sc_time};
 use chorus::Chorus;
+use delay::Delay;
 use leslie::Leslie;
 use patches::Patch;
 use reverb::Reverb;
+use sysfx::{EffectConfig, EffectParams, Variation};
 use voice::Voice;
 
 const MAX_VOICES: usize = 64;
@@ -44,12 +49,21 @@ pub struct Synth {
   key_shift: f32,
   reverb: Reverb,
   chorus: Chorus,
+  /// The CC94 send effect: GS delay or XG variation.
+  variation: VariationFx,
+  /// System effect parameters (GS / XG / GM2 SysEx) and the settings they
+  /// give.
+  fx: EffectParams,
+  fx_cfg: EffectConfig,
   /// Per-channel dry mix, per-voice scratch, and the reverb and chorus send
   /// buses (interleaved stereo).
   channel_buf: Vec<f32>,
   voice_buf: Vec<f32>,
   send_buf: Vec<f32>,
   chorus_buf: Vec<f32>,
+  /// CC94 (delay / variation) send bus and an effect output scratch.
+  delay_buf: Vec<f32>,
+  wet_buf: Vec<f32>,
   /// Per-channel sends when voices carry their own send levels (drum NRPNs).
   rev_scratch: Vec<f32>,
   cho_scratch: Vec<f32>,
@@ -73,10 +87,15 @@ impl Synth {
       key_shift: 0.0,
       reverb: Reverb::new(sr),
       chorus: Chorus::new(sr),
+      variation: VariationFx::Delay(Box::new(Delay::new(sr))),
+      fx: EffectParams::default(),
+      fx_cfg: EffectParams::default().config(),
       channel_buf: Vec::new(),
       voice_buf: Vec::new(),
       send_buf: Vec::new(),
       chorus_buf: Vec::new(),
+      delay_buf: Vec::new(),
+      wet_buf: Vec::new(),
       rev_scratch: Vec::new(),
       cho_scratch: Vec::new(),
       leslies: std::array::from_fn(|_| None),
@@ -393,6 +412,7 @@ impl Synth {
       84 => ch.portamento_from = Some(value),
       91 => ch.reverb = v,
       93 => ch.chorus = v,
+      94 => ch.delay = v,
       96 => self.data_step(channel, 1),
       97 => self.data_step(channel, -1),
       98 => {
@@ -501,8 +521,11 @@ impl Synth {
 
   /// System-exclusive messages (without F0 / F7): GM/GM2 System On, GS
   /// reset and XG System On; universal master volume, balance, fine and
-  /// coarse tuning; GS master volume, pan, tune, key shift and rhythm-part
-  /// assignment; XG master volume, tune, transpose and drum part mode.
+  /// coarse tuning; GM2 reverb and chorus parameters; GS master volume,
+  /// pan, tune, key shift, rhythm-part assignment, effect sends and the
+  /// reverb, chorus and delay parameters; XG master volume, tune,
+  /// transpose, drum part mode, effect sends and the reverb, chorus and
+  /// variation parameters.
   pub fn sysex(&mut self, data: &[u8]) {
     match data {
       // Universal non-real-time: General MIDI 1 / 2 System On, GM off.
@@ -521,6 +544,25 @@ impl Synth {
       [0x7F, _, 0x04, 0x04, _, msb, ..] => {
         self.master_coarse = *msb as f32 - 64.0;
         self.update_tuning();
+      }
+      // GM2 Global Parameter Control: slot 01 01 (reverb) or 01 02
+      // (chorus), then parameter / value pairs.
+      [
+        0x7F,
+        _,
+        0x04,
+        0x05,
+        0x01,
+        0x01,
+        0x01,
+        0x01,
+        slot @ (1 | 2),
+        rest @ ..,
+      ] => {
+        for pv in rest.chunks_exact(2) {
+          self.fx.gm2_set(*slot, pv[0], pv[1]);
+        }
+        self.apply_effects();
       }
       // Roland GS (model 0x42), data set 1 (0x12): address, data, checksum.
       [0x41, _, 0x42, 0x12, a, b, c, rest @ ..] if !rest.is_empty() => {
@@ -561,6 +603,21 @@ impl Synth {
         let part = gs_part_channel(p & 0x0F);
         self.channels[part].is_drums = v != 0;
       }
+      // Part effect sends: chorus, reverb, delay (as CC93 / 91 / 94).
+      (0x40, p, 0x21 | 0x22 | 0x2C, Some(v)) if p & 0xF0 == 0x10 => {
+        let ch = &mut self.channels[gs_part_channel(p & 0x0F)];
+        let v = v as f32 / 127.0;
+        match c {
+          0x21 => ch.chorus = v,
+          0x22 => ch.reverb = v,
+          _ => ch.delay = v,
+        }
+      }
+      // System effects: reverb, chorus and delay.
+      (0x40, 0x01, 0x30..=0x5A, _) => {
+        self.fx.gs_set(c, body);
+        self.apply_effects();
+      }
       _ => {}
     }
   }
@@ -569,7 +626,11 @@ impl Synth {
     let first = body.first().copied();
     match (a, b, c, first) {
       // XG System On / all parameter reset.
-      (0x00, 0x00, 0x7E | 0x7F, _) => self.reset(),
+      (0x00, 0x00, 0x7E | 0x7F, _) => {
+        self.reset();
+        self.fx = EffectParams::xg();
+        self.apply_effects();
+      }
       (0x00, 0x00, 0x00, _) if body.len() >= 4 => {
         let v = body[..4]
           .iter()
@@ -585,6 +646,21 @@ impl Synth {
       // Multi part: part mode (0 normal, 1 drum, 2–5 drum setups).
       (0x08, p, 0x07, Some(v)) if (p as usize) < 16 => {
         self.channels[p as usize].is_drums = v != 0;
+      }
+      // Multi part: chorus, reverb and variation send.
+      (0x08, p, 0x12..=0x14, Some(v)) if (p as usize) < 16 => {
+        let ch = &mut self.channels[p as usize];
+        let v = v as f32 / 127.0;
+        match c {
+          0x12 => ch.chorus = v,
+          0x13 => ch.reverb = v,
+          _ => ch.delay = v,
+        }
+      }
+      // Effect 1: reverb, chorus and variation.
+      (0x02, 0x01, _, _) => {
+        self.fx.xg_set(c, body);
+        self.apply_effects();
       }
       _ => {}
     }
@@ -607,6 +683,26 @@ impl Synth {
     self.master_coarse = 0.0;
     self.key_shift = 0.0;
     self.update_tuning();
+    self.fx = EffectParams::default();
+    self.apply_effects();
+  }
+
+  /// Bring the effects in line with the system-effect parameters.
+  fn apply_effects(&mut self) {
+    let cfg = self.fx.config();
+    if cfg == self.fx_cfg {
+      return;
+    }
+    if cfg.reverb != self.fx_cfg.reverb {
+      self.reverb.configure(&cfg.reverb);
+    }
+    if cfg.chorus != self.fx_cfg.chorus {
+      self.chorus.configure(&cfg.chorus);
+    }
+    if cfg.variation != self.fx_cfg.variation {
+      self.variation.configure(&cfg.variation, self.sr);
+    }
+    self.fx_cfg = cfg;
   }
 
   fn update_tuning(&mut self) {
@@ -624,14 +720,20 @@ impl Synth {
     self.send_buf.resize(len, 0.0);
     self.chorus_buf.clear();
     self.chorus_buf.resize(len, 0.0);
+    self.delay_buf.clear();
+    self.delay_buf.resize(len, 0.0);
+    self.wet_buf.resize(len, 0.0);
     self.channel_buf.resize(len, 0.0);
     self.voice_buf.resize(len, 0.0);
     self.rev_scratch.resize(len, 0.0);
     self.cho_scratch.resize(len, 0.0);
+    let cfg = self.fx_cfg;
+    let insertion = cfg.insertion.filter(|_| cfg.variation != Variation::Off);
     // Render channel by channel so each channel's mix can be sent to the
-    // effects at its own CC91 / CC93 level.
+    // effects at its own CC91 / CC93 / CC94 level.
     for (c, ch) in self.channels.iter().enumerate() {
-      if !self.voices.iter().any(|v| v.channel as usize == c) {
+      let inserted = insertion.map(|i| i.0) == Some(c);
+      if !inserted && !self.voices.iter().any(|v| v.channel as usize == c) {
         continue;
       }
       let buf = &mut self.channel_buf;
@@ -679,6 +781,15 @@ impl Synth {
           .get_or_insert_with(|| Leslie::new(spec, self.sr))
           .process(buf, fast, gl, gr);
       }
+      if let Some((_, wet)) = insertion.filter(|_| inserted) {
+        // XG variation as an insertion effect on this part.
+        let w = &mut self.wet_buf;
+        w.fill(0.0);
+        self.variation.process(buf, w);
+        for (b, x) in buf.iter_mut().zip(w.iter()) {
+          *b = *b * (1.0 - wet) + *x * wet;
+        }
+      }
       let (rev_src, cho_src) = if own_sends {
         (&self.rev_scratch, &self.cho_scratch)
       } else {
@@ -698,10 +809,28 @@ impl Synth {
           *s += *x * ch.chorus;
         }
       }
+      if ch.delay > 0.0 && insertion.is_none() {
+        for (s, x) in self.delay_buf.iter_mut().zip(buf.iter()) {
+          *s += *x * ch.delay;
+        }
+      }
     }
-    // Without any send the chorus rings out, then skips itself.
-    self.chorus.process(&self.chorus_buf, out);
-    self.reverb.process(&self.send_buf, out);
+    // The send effects. GS: chorus → delay → reverb (the chorus can feed
+    // the delay); XG: variation → chorus → reverb. Without any send the
+    // chorus and the delay ring out, then skip themselves.
+    if cfg.variation_first {
+      self.run_variation(out, &cfg);
+      self.run_chorus(out, &cfg);
+    } else {
+      self.run_chorus(out, &cfg);
+      self.run_variation(out, &cfg);
+    }
+    if cfg.reverb_level > 0.0 {
+      let w = &mut self.wet_buf;
+      w.fill(0.0);
+      self.reverb.process(&self.send_buf, w);
+      mix(out, w, cfg.reverb_level);
+    }
     let mg = self.master_gain * self.master_volume;
     let (bl, br) = (
       (1.0 - self.master_balance).min(1.0),
@@ -715,6 +844,51 @@ impl Synth {
     let frames = len / 2;
     self.sample_clock = self.sample_clock.wrapping_add(frames as u64);
     self.voices.retain(|v| !v.is_idle());
+  }
+
+  /// The chorus send effect: its output goes to the mix and on to the
+  /// reverb and (GS) delay buses.
+  fn run_chorus(&mut self, out: &mut [f32], cfg: &EffectConfig) {
+    if cfg.chorus_level <= 0.0 {
+      return;
+    }
+    let w = &mut self.wet_buf;
+    w.fill(0.0);
+    self.chorus.process(&self.chorus_buf, w);
+    mix(out, w, cfg.chorus_level);
+    if cfg.chorus_to_reverb > 0.0 {
+      mix(
+        &mut self.send_buf,
+        w,
+        cfg.chorus_level * cfg.chorus_to_reverb,
+      );
+    }
+    if cfg.chorus_to_delay > 0.0 {
+      mix(
+        &mut self.delay_buf,
+        w,
+        cfg.chorus_level * cfg.chorus_to_delay,
+      );
+    }
+  }
+
+  /// The CC94 send effect (GS delay, XG variation in system connection).
+  fn run_variation(&mut self, out: &mut [f32], cfg: &EffectConfig) {
+    if cfg.variation_level <= 0.0 || cfg.insertion.is_some() {
+      return;
+    }
+    let w = &mut self.wet_buf;
+    w.fill(0.0);
+    self.variation.process(&self.delay_buf, w);
+    mix(out, w, cfg.variation_level);
+    if cfg.variation_to_reverb > 0.0 {
+      let g = cfg.variation_level * cfg.variation_to_reverb;
+      mix(&mut self.send_buf, w, g);
+    }
+    if cfg.variation_to_chorus > 0.0 {
+      let g = cfg.variation_level * cfg.variation_to_chorus;
+      mix(&mut self.chorus_buf, w, g);
+    }
   }
 
   fn add_voice(&mut self, v: Voice) {
@@ -741,6 +915,57 @@ impl Synth {
     }
     if let Some(i) = best {
       self.voices.swap_remove(i);
+    }
+  }
+}
+
+/// `out += x · gain`.
+fn mix(out: &mut [f32], x: &[f32], gain: f32) {
+  for (o, v) in out.iter_mut().zip(x) {
+    *o += *v * gain;
+  }
+}
+
+/// The DSP object behind the CC94 bus, matching `sysfx::Variation`.
+enum VariationFx {
+  Off,
+  Delay(Box<Delay>),
+  Chorus(Box<Chorus>),
+  Reverb(Box<Reverb>),
+}
+
+impl VariationFx {
+  /// Reconfigure, replacing the effect when the kind changes.
+  fn configure(&mut self, v: &Variation, sr: f32) {
+    match (&mut *self, v) {
+      (VariationFx::Delay(d), Variation::Delay(s)) => d.configure(s),
+      (VariationFx::Chorus(c), Variation::Chorus(s)) => c.configure(s),
+      (VariationFx::Reverb(r), Variation::Reverb(s)) => r.configure(s),
+      (_, Variation::Off) => *self = VariationFx::Off,
+      (_, Variation::Delay(s)) => {
+        let mut d = Delay::new(sr);
+        d.configure(s);
+        *self = VariationFx::Delay(Box::new(d));
+      }
+      (_, Variation::Chorus(s)) => {
+        let mut c = Chorus::new(sr);
+        c.configure(s);
+        *self = VariationFx::Chorus(Box::new(c));
+      }
+      (_, Variation::Reverb(s)) => {
+        let mut r = Reverb::new(sr);
+        r.configure(s);
+        *self = VariationFx::Reverb(Box::new(r));
+      }
+    }
+  }
+
+  fn process(&mut self, send: &[f32], out: &mut [f32]) {
+    match self {
+      VariationFx::Off => {}
+      VariationFx::Delay(d) => d.process(send, out),
+      VariationFx::Chorus(c) => c.process(send, out),
+      VariationFx::Reverb(r) => r.process(send, out),
     }
   }
 }
@@ -1108,6 +1333,131 @@ mod tests {
     s.note_on(0, 69, 100);
     let f = freq(&left(&run(&mut s, 0.5))[(0.2 * SR) as usize..]);
     assert!((f / 880.0 - 1.0).abs() < 0.005, "master coarse: {f}");
+  }
+
+  /// A GS data-set message with its checksum.
+  fn gs_sysex(addr: [u8; 3], data: &[u8]) -> Vec<u8> {
+    let mut m = vec![0x41, 0x10, 0x42, 0x12];
+    m.extend_from_slice(&addr);
+    m.extend_from_slice(data);
+    let sum: u32 = addr.iter().chain(data).map(|&b| b as u32).sum();
+    m.push(((128 - sum % 128) % 128) as u8);
+    m
+  }
+
+  /// An XG parameter change.
+  fn xg_sysex(addr: [u8; 3], data: &[u8]) -> Vec<u8> {
+    let mut m = vec![0x43, 0x10, 0x4C];
+    m.extend_from_slice(&addr);
+    m.extend_from_slice(data);
+    m
+  }
+
+  /// RMS of the left channel of `x` between `a` and `b` seconds.
+  fn window(x: &[f32], a: f32, b: f32) -> f32 {
+    let l = left(x);
+    rms(&l[(a * SR) as usize..(b * SR) as usize])
+  }
+
+  /// A short, dry click of a note on channel 0 after `setup`; returns 1 s.
+  fn blip(setup: &dyn Fn(&mut Synth)) -> Vec<f32> {
+    let mut s = synth(115); // woodblock: short and dry
+    s.control_change(0, 91, 0);
+    setup(&mut s);
+    s.note_on(0, 76, 120);
+    let mut out = run(&mut s, 0.05);
+    s.note_off(0, 76);
+    out.extend(run(&mut s, 0.95));
+    out
+  }
+
+  #[test]
+  fn cc94_feeds_the_gs_delay() {
+    let dry = blip(&|_| {});
+    let wet = blip(&|s| s.control_change(0, 94, 127));
+    // The default GS delay (Delay 1) repeats after 340 ms.
+    let echo = |x: &[f32]| window(x, 0.33, 0.40);
+    assert!(
+      echo(&wet) > 20.0 * echo(&dry).max(1e-6),
+      "echo {} vs dry {}",
+      echo(&wet),
+      echo(&dry)
+    );
+    // Delay macro 3 (Delay 4) repeats after 130 ms instead.
+    let short = blip(&|s| {
+      s.sysex(&gs_sysex([0x40, 0x01, 0x50], &[0x03]));
+      s.control_change(0, 94, 127);
+    });
+    assert!(window(&short, 0.12, 0.19) > 20.0 * window(&dry, 0.12, 0.19));
+    // The delay level parameter turns it off.
+    let off = blip(&|s| {
+      s.sysex(&gs_sysex([0x40, 0x01, 0x58], &[0]));
+      s.control_change(0, 94, 127);
+    });
+    assert!(echo(&off) < 1e-4);
+  }
+
+  #[test]
+  fn gs_part_sends_and_reverb_parameters() {
+    let tail = |setup: &dyn Fn(&mut Synth)| {
+      let x = blip(&|s| {
+        s.control_change(0, 91, 127);
+        setup(s);
+      });
+      window(&x, 0.6, 1.0)
+    };
+    let hall = tail(&|_| {});
+    // Room 1 dies away much sooner than the default hall.
+    let room = tail(&|s| s.sysex(&gs_sysex([0x40, 0x01, 0x30], &[0x00])));
+    assert!(room < 0.5 * hall, "room {room} vs hall {hall}");
+    // Reverb time 127 rings longer, reverb level 0 is silent.
+    let long = tail(&|s| s.sysex(&gs_sysex([0x40, 0x01, 0x34], &[127])));
+    assert!(long > 1.5 * hall, "time 127: {long} vs {hall}");
+    let mute = tail(&|s| s.sysex(&gs_sysex([0x40, 0x01, 0x33], &[0])));
+    assert!(mute < 1e-5);
+    // GS part reverb send (part 1 = channel 0) set to 0.
+    let dry = tail(&|s| s.sysex(&gs_sysex([0x40, 0x11, 0x22], &[0])));
+    assert!(dry < 1e-5);
+    // A GS reset brings the defaults back.
+    let mut s = Synth::new(SR);
+    s.sysex(&gs_sysex([0x40, 0x01, 0x30], &[0x05]));
+    s.sysex(&gs_sysex([0x40, 0x00, 0x7F], &[0x00]));
+    assert_eq!(s.fx_cfg, sysfx::EffectParams::default().config());
+  }
+
+  #[test]
+  fn xg_variation_as_system_and_insertion_effect() {
+    let echo = |x: &[f32]| window(x, 0.17, 0.24);
+    let xg_on = |s: &mut Synth| s.sysex(&xg_sysex([0, 0, 0x7E], &[0]));
+    let dry = blip(&|s| {
+      xg_on(s);
+      s.control_change(0, 91, 0);
+    });
+    // Variation Echo (L delay 170 ms) in system connection, fed by CC94.
+    let system = blip(&|s| {
+      xg_on(s);
+      s.control_change(0, 91, 0);
+      s.sysex(&xg_sysex([0x02, 0x01, 0x40], &[0x07, 0x00]));
+      s.sysex(&xg_sysex([0x02, 0x01, 0x5A], &[0x01]));
+      s.control_change(0, 94, 127);
+    });
+    assert!(echo(&system) > 20.0 * echo(&dry).max(1e-6));
+    // In the default insertion connection CC94 does nothing …
+    let unused = blip(&|s| {
+      xg_on(s);
+      s.control_change(0, 91, 0);
+      s.sysex(&xg_sysex([0x02, 0x01, 0x40], &[0x07, 0x00]));
+      s.control_change(0, 94, 127);
+    });
+    assert!(echo(&unused) < 2.0 * echo(&dry).max(1e-6));
+    // … until the variation is inserted on part 1 (channel 0).
+    let inserted = blip(&|s| {
+      xg_on(s);
+      s.control_change(0, 91, 0);
+      s.sysex(&xg_sysex([0x02, 0x01, 0x40], &[0x07, 0x00]));
+      s.sysex(&xg_sysex([0x02, 0x01, 0x5B], &[0x00]));
+    });
+    assert!(echo(&inserted) > 20.0 * echo(&dry).max(1e-6));
   }
 
   #[test]

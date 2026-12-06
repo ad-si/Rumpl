@@ -449,6 +449,26 @@ const FEATURES: &[Feature] = &[
     "SysEx: GS rhythm-part assignment and XG drum part mode on melodic channels, then GM System On resetting everything.",
     sysex_reset,
   ),
+  (
+    "32-gs-reverb-chorus",
+    "GS SysEx: reverb macros Room 1 → Panning Delay, then Hall 1 with reverb time 20, 64 and 127; chorus macros Chorus 1 → Short Delay (FB).",
+    gs_reverb_chorus,
+  ),
+  (
+    "33-delay-send",
+    "CC94: the GS delay with send 0 and 127, then the delay macros Delay 1–3, Pan Delay 1–3 and Pan Repeat, then delay time and feedback raised.",
+    delay_send,
+  ),
+  (
+    "34-gm2-effects",
+    "GM2 Global Parameter Control: reverb type small room → plate and reverb time; chorus type Chorus 1 → Flanger and chorus rate.",
+    gm2_effects,
+  ),
+  (
+    "35-xg-variation",
+    "XG: reverb types Hall 1, Room 1, Stage, Plate; chorus, celeste and flanger; then the variation effect as a system effect fed by CC94 (Delay L,C,R, Echo, Cross Delay) and inserted on one part.",
+    xg_variation,
+  ),
 ];
 
 /// Names (without extension) and descriptions of the feature demos.
@@ -1187,6 +1207,165 @@ fn sysex_reset() -> Demo {
   d.line(12.5, 0.5, 0.45, 0, &MELODY, 96);
   // Channels 2 and 3 are melodic again: piano.
   d.line(16.5, 0.5, 0.45, 1, &C_MAJOR, 90);
+  d
+}
+
+/// XG data set to `addr` (model 4C).
+fn xg(d: &mut Demo, t: f64, addr: [u8; 3], data: &[u8]) {
+  let mut body = vec![0x43, 0x10, 0x4C];
+  body.extend_from_slice(&addr);
+  body.extend_from_slice(data);
+  d.sysex(t, &body);
+}
+
+/// GM2 Global Parameter Control: `slot` 1 = reverb, 2 = chorus.
+fn gm2_fx(d: &mut Demo, t: f64, slot: u8, param: u8, value: u8) {
+  d.sysex(t, &[0x7F, 0x7F, 0x04, 0x05, 1, 1, 1, 1, slot, param, value]);
+}
+
+/// A short staccato phrase and a chord: what an effect does to a dry
+/// attack and to its tail.
+fn stab(d: &mut Demo, t: f64, ch: u8) {
+  d.line(t, 0.5, 0.2, ch, &[60, 64, 67, 72], 100);
+  d.chord(t + 2.0, 0.25, ch, &[48, 55, 64], 100);
+}
+
+fn gs_reverb_chorus() -> Demo {
+  let mut d = Demo::new(100);
+  d.gs(0.0, [0x40, 0x00, 0x7F], &[0]); // GS reset
+  d.program(0.0, 0, PIANO);
+  d.cc(0.0, 0, 91, 90);
+  // Reverb macros 0–7: Room 1–3, Hall 1–2, Plate, Delay, Panning Delay.
+  for m in 0..8u8 {
+    let t = 0.5 + m as f64 * 5.0;
+    d.gs(t, [0x40, 0x01, 0x30], &[m]);
+    stab(&mut d, t, 0);
+  }
+  // Hall 1 with a short, the default and a long reverb time.
+  for (i, time) in [20u8, 64, 127].into_iter().enumerate() {
+    let t = 40.5 + i as f64 * 6.0;
+    d.gs(t, [0x40, 0x01, 0x30], &[3]);
+    d.gs(t, [0x40, 0x01, 0x34], &[time]);
+    stab(&mut d, t, 0);
+  }
+  // Chorus macros 0–7 on strings: Chorus 1–4, Feedback Chorus, Flanger,
+  // Short Delay, Short Delay (FB).
+  d.cc(58.5, 0, 91, 30);
+  d.cc(58.5, 0, 93, 127);
+  d.program(58.5, 0, STRINGS);
+  for m in 0..8u8 {
+    let t = 59.0 + m as f64 * 5.0;
+    d.gs(t, [0x40, 0x01, 0x38], &[m]);
+    d.chord(t, 3.5, 0, &[55, 62, 67, 71], 90);
+  }
+  d
+}
+
+fn delay_send() -> Demo {
+  let mut d = Demo::new(100);
+  d.gs(0.0, [0x40, 0x00, 0x7F], &[0]); // GS reset
+  d.program(0.0, 0, SQUARE_LEAD);
+  d.cc(0.0, 0, 91, 20);
+  let phrase = |d: &mut Demo, t: f64| {
+    d.line(t, 1.0, 0.25, 0, &[72, 67, 64, 60], 100);
+  };
+  // Send off, then on (Delay 1, 340 ms).
+  phrase(&mut d, 0.5);
+  d.cc(6.0, 0, 94, 127);
+  phrase(&mut d, 6.5);
+  // Delay macros: Delay 1–3, Pan Delay 1–3, Pan Repeat.
+  for (i, m) in [0u8, 1, 2, 4, 5, 6, 9].into_iter().enumerate() {
+    let t = 13.0 + i as f64 * 7.0;
+    d.gs(t, [0x40, 0x01, 0x50], &[m]);
+    phrase(&mut d, t);
+  }
+  // Delay 1 with a longer centre time (0x6A = 550 ms), then more feedback.
+  d.gs(62.0, [0x40, 0x01, 0x50], &[0]);
+  d.gs(62.0, [0x40, 0x01, 0x52], &[0x6A]);
+  phrase(&mut d, 62.0);
+  d.gs(70.0, [0x40, 0x01, 0x59], &[64 + 50]);
+  phrase(&mut d, 70.0);
+  d
+}
+
+fn gm2_effects() -> Demo {
+  let mut d = Demo::new(100);
+  d.sysex(0.0, &[0x7E, 0x7F, 0x09, 0x03]); // GM2 System On
+  d.program(0.0, 0, PIANO);
+  d.cc(0.0, 0, 91, 90);
+  // Reverb types: small, medium, large room, medium, large hall, plate.
+  for (i, ty) in [0u8, 1, 2, 3, 4, 8].into_iter().enumerate() {
+    let t = 0.5 + i as f64 * 5.0;
+    gm2_fx(&mut d, t, 1, 0, ty);
+    stab(&mut d, t, 0);
+  }
+  // Large hall, reverb time 0.37 s, 1 s, 4.5 s.
+  for (i, time) in [0u8, 40, 100].into_iter().enumerate() {
+    let t = 30.5 + i as f64 * 6.0;
+    gm2_fx(&mut d, t, 1, 0, 4);
+    gm2_fx(&mut d, t, 1, 1, time);
+    stab(&mut d, t, 0);
+  }
+  // Chorus types: Chorus 1–4, FB Chorus, Flanger.
+  d.program(48.5, 0, EPIANO);
+  d.cc(48.5, 0, 91, 30);
+  d.cc(48.5, 0, 93, 127);
+  for ty in 0..6u8 {
+    let t = 49.0 + ty as f64 * 5.0;
+    gm2_fx(&mut d, t, 2, 0, ty);
+    d.chord(t, 3.5, 0, &[57, 60, 64, 67], 90);
+  }
+  // Chorus 3, rate slow (0.4 Hz) and fast (4 Hz).
+  for (i, rate) in [3u8, 33].into_iter().enumerate() {
+    let t = 79.0 + i as f64 * 5.0;
+    gm2_fx(&mut d, t, 2, 0, 2);
+    gm2_fx(&mut d, t, 2, 1, rate);
+    d.chord(t, 3.5, 0, &[57, 60, 64, 67], 90);
+  }
+  d
+}
+
+fn xg_variation() -> Demo {
+  let mut d = Demo::new(100);
+  xg(&mut d, 0.0, [0x00, 0x00, 0x7E], &[0]); // XG System On
+  d.program(0.0, 0, PIANO);
+  d.cc(0.0, 0, 91, 90);
+  // Reverb types: Hall 1, Room 1, Stage 1, Plate.
+  for (i, ty) in [0x01u8, 0x02, 0x03, 0x04].into_iter().enumerate() {
+    let t = 0.5 + i as f64 * 5.0;
+    xg(&mut d, t, [0x02, 0x01, 0x00], &[ty, 0]);
+    stab(&mut d, t, 0);
+  }
+  xg(&mut d, 20.5, [0x02, 0x01, 0x00], &[0x01, 0]);
+  // Chorus types: Chorus 1, Celeste 1, Flanger 1.
+  d.program(20.5, 0, EPIANO);
+  d.cc(20.5, 0, 91, 30);
+  d.cc(20.5, 0, 93, 127);
+  for (i, ty) in [0x41u8, 0x42, 0x43].into_iter().enumerate() {
+    let t = 21.0 + i as f64 * 5.0;
+    xg(&mut d, t, [0x02, 0x01, 0x20], &[ty, 0]);
+    d.chord(t, 3.5, 0, &[57, 60, 64, 67], 90);
+  }
+  d.cc(36.0, 0, 93, 0);
+  // The variation as a system effect, fed by CC94: Delay L,C,R, Echo,
+  // Cross Delay.
+  d.program(36.0, 0, SQUARE_LEAD);
+  d.cc(36.0, 0, 91, 20);
+  d.cc(36.0, 0, 94, 127);
+  xg(&mut d, 36.0, [0x02, 0x01, 0x5A], &[1]);
+  for (i, ty) in [0x05u8, 0x07, 0x08].into_iter().enumerate() {
+    let t = 36.5 + i as f64 * 7.0;
+    xg(&mut d, t, [0x02, 0x01, 0x40], &[ty, 0]);
+    d.line(t, 1.0, 0.25, 0, &[72, 67, 64, 60], 100);
+  }
+  // Chorus 1 inserted on part 2 (an organ) while part 1 plays dry:
+  // insertion ignores the sends.
+  xg(&mut d, 57.5, [0x02, 0x01, 0x5A], &[0]);
+  xg(&mut d, 57.5, [0x02, 0x01, 0x40], &[0x41, 0]);
+  xg(&mut d, 57.5, [0x02, 0x01, 0x5B], &[1]);
+  d.program(57.5, 1, ORGAN);
+  d.chord(58.0, 6.0, 1, &[55, 59, 62, 67], 90);
+  d.line(58.0, 1.0, 0.25, 0, &[79, 76, 74, 72, 74, 76], 90);
   d
 }
 

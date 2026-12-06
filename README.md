@@ -113,7 +113,9 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
 - Every channel feeds a shared stereo room reverb (8-line feedback delay
   network, RT60 ≈ 1.9 s). The send level is MIDI CC91 (default 40, as in
   GM2/GS); a file can set CC91 to 0 for a dry channel.
-- A chorus send bus (CC93, default 0) sits next to the reverb.
+- A chorus send bus (CC93, default 0) and a delay send bus (CC94, default
+  0) sit next to the reverb. GS, XG and GM2 SysEx select their types and
+  parameters.
 - Output goes to `cpal` for `play` and `listen`, or a streaming WAV writer
   for `render`.
 
@@ -128,7 +130,7 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
   (5/65/84), data entry and increment/decrement (6/38/96/97), volume (7),
   pan (10), expression (11), sustain/sostenuto/soft pedals (64/66/67), sound
   controllers 71–78 (resonance, release, attack, brightness, decay, vibrato
-  rate/depth/delay), reverb and chorus sends (91/93), all sound off, reset
+  rate/depth/delay), reverb, chorus and delay/variation sends (91/93/94), all sound off, reset
   all controllers, all notes off, omni (as all notes off), mono/poly
   (120–127).
 - RPNs: pitch-bend range, fine and coarse tuning, modulation depth range.
@@ -138,3 +140,12 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
 - SysEx: GM/GM2 System On, GS reset, XG System On; master volume, balance
   and tuning (universal, GS and XG); GS key shift and rhythm-part
   assignment; XG transpose and drum part mode.
+- Effect SysEx: GS reverb (macro, character, pre-LPF, level, time,
+  feedback, pre-delay), chorus (macro, pre-LPF, level, feedback, delay,
+  rate, depth, send to reverb/delay) and delay (macro, times, levels,
+  feedback, send to reverb) and the GS part sends; GM2 Global Parameter
+  Control for reverb and chorus type and time/rate/depth/feedback/send;
+  XG reverb, chorus and variation types and parameters, returns, pans and
+  sends, the variation as system or insertion effect, and XG part sends.
+  Unsupported XG variation types (early reflections, phaser, distortion,
+  rotary, EQ, …) are silent.

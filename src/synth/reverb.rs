@@ -24,6 +24,10 @@
 //!   decorrelated stereo image.
 //!
 //! The reverb is fully deterministic, so offline renders stay reproducible.
+//!
+//! [`ReverbSettings`] reshape it for the GS / XG / GM2 reverb types (room
+//! size, RT60, damping, pre-delay, input filters). Two GS characters are not
+//! rooms but echoes: `Delay` (a feedback delay) and `PanDelay` (ping-pong).
 
 /// Mid-band reverberation time in seconds.
 const RT60: f32 = 1.9;
@@ -44,9 +48,113 @@ const LINE_SAMPLES_44K: [f32; N] = [
 /// Modulation depth in samples at 44.1 kHz and per-line rates in Hz.
 const MOD_DEPTH_44K: f32 = 7.0;
 const MOD_RATES: [f32; N] = [0.13, 0.21, 0.29, 0.37, 0.43, 0.53, 0.61, 0.71];
-/// Diffuser all-pass lengths (samples at 44.1 kHz) and coefficient.
+/// Diffuser all-pass lengths (samples at 44.1 kHz) and default coefficient.
 const DIFFUSER_SAMPLES_44K: [f32; 4] = [210.0, 158.0, 561.0, 410.0];
 const DIFFUSION: f32 = 0.65;
+/// Longest pre-delay (s): the GS pre-delay parameter goes up to 127 ms on
+/// top of the character's own.
+const MAX_PREDELAY: f32 = 0.2;
+/// Longest echo of the delay characters (s).
+const MAX_ECHO: f32 = 1.0;
+/// Level of the first echo of the delay characters for a send of 1.0.
+const ECHO_WET: f32 = 0.5;
+
+/// What the reverb does with its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReverbMode {
+  /// The feedback delay network (rooms, halls, plates).
+  Room,
+  /// A mono feedback delay (GS reverb character 6).
+  Delay,
+  /// A ping-pong delay alternating left and right (GS character 7).
+  PanDelay,
+}
+
+/// Shape of the room. `Default` is the GM2/GS default large hall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReverbSettings {
+  pub mode: ReverbMode,
+  /// Delay-line length scale (room size), 0.2..1.
+  pub size: f32,
+  /// Mid-band reverberation time, s.
+  pub rt60: f32,
+  /// Corner of the in-loop damping low-pass, Hz.
+  pub damp_hz: f32,
+  /// Pre-delay, s.
+  pub predelay: f32,
+  /// Diffuser all-pass coefficient, 0..0.8.
+  pub diffusion: f32,
+  /// Input low-pass (GS pre-LPF, XG LPF), Hz; 0 = off.
+  pub lowpass_hz: f32,
+  /// Input high-pass (XG HPF), Hz; 0 = off.
+  pub highpass_hz: f32,
+  /// Echo time and feedback of the delay modes.
+  pub echo_time: f32,
+  pub echo_feedback: f32,
+}
+
+impl Default for ReverbSettings {
+  fn default() -> Self {
+    Self {
+      mode: ReverbMode::Room,
+      size: 1.0,
+      rt60: RT60,
+      damp_hz: DAMP_HZ,
+      predelay: PREDELAY,
+      diffusion: DIFFUSION,
+      lowpass_hz: 0.0,
+      highpass_hz: 0.0,
+      echo_time: 0.25,
+      echo_feedback: 0.3,
+    }
+  }
+}
+
+/// One-pole low-pass and high-pass on the mono input; a corner of 0 turns
+/// a stage off.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InputFilter {
+  lp: f32,
+  lp_state: f32,
+  hp: f32,
+  hp_state: f32,
+}
+
+impl InputFilter {
+  pub fn new(lowpass_hz: f32, highpass_hz: f32, sr: f32) -> Self {
+    let pole = |hz: f32| {
+      if hz > 0.0 && hz < 0.45 * sr {
+        (-std::f32::consts::TAU * hz / sr).exp()
+      } else {
+        0.0
+      }
+    };
+    Self {
+      lp: pole(lowpass_hz),
+      lp_state: 0.0,
+      hp: pole(highpass_hz),
+      hp_state: 0.0,
+    }
+  }
+
+  pub fn is_off(&self) -> bool {
+    self.lp == 0.0 && self.hp == 0.0
+  }
+
+  #[inline]
+  pub fn process(&mut self, x: f32) -> f32 {
+    let mut y = x;
+    if self.lp != 0.0 {
+      self.lp_state = y + self.lp * (self.lp_state - y);
+      y = self.lp_state;
+    }
+    if self.hp != 0.0 {
+      self.hp_state = y + self.hp * (self.hp_state - y);
+      y -= self.hp_state;
+    }
+    y
+  }
+}
 
 const IN_SIGNS: [f32; N] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
 const OUT_L: [f32; N] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
@@ -97,19 +205,23 @@ struct Allpass {
 
 impl Allpass {
   #[inline]
-  fn process(&mut self, x: f32) -> f32 {
+  fn process(&mut self, x: f32, g: f32) -> f32 {
     let d = self.delay.read(self.len);
-    let v = x - DIFFUSION * d;
+    let v = x - g * d;
     self.delay.write(v);
-    d + DIFFUSION * v
+    d + g * v
   }
 }
 
 #[derive(Clone, Debug)]
 pub struct Reverb {
+  sr: f32,
+  settings: ReverbSettings,
+  input: InputFilter,
   predelay: Delay,
   predelay_len: f32,
   diffusers: Vec<Allpass>,
+  diffusion: f32,
   lines: Vec<Delay>,
   line_len: [f32; N],
   gains: [f32; N],
@@ -118,22 +230,20 @@ pub struct Reverb {
   mod_depth: f32,
   phase: [f32; N],
   phase_inc: [f32; N],
+  /// Echo lines of the delay modes (left/right for the ping-pong).
+  echo: [Delay; 2],
+  echo_len: f32,
 }
 
 impl Reverb {
   pub fn new(sr: f32) -> Self {
     let scale = sr / 44_100.0;
     let mod_depth = MOD_DEPTH_44K * scale;
-    let mut line_len = [0.0; N];
-    let mut gains = [0.0; N];
     let mut lines = Vec::with_capacity(N);
     let mut phase = [0.0; N];
     let mut phase_inc = [0.0; N];
     for i in 0..N {
       let len = LINE_SAMPLES_44K[i] * scale;
-      line_len[i] = len;
-      // -60 dB after RT60 seconds: per pass of `len` samples.
-      gains[i] = 10f32.powf(-3.0 * len / (RT60 * sr));
       lines.push(Delay::new((len + mod_depth) as usize + 4));
       phase[i] = i as f32 / N as f32; // spread the LFOs apart
       phase_inc[i] = MOD_RATES[i] / sr;
@@ -148,20 +258,54 @@ impl Reverb {
         }
       })
       .collect();
-    let predelay_len = PREDELAY * sr;
-    Self {
-      predelay: Delay::new(predelay_len as usize + 2),
-      predelay_len,
+    let echo_cap = (MAX_ECHO * sr) as usize + 4;
+    let mut rv = Self {
+      sr,
+      settings: ReverbSettings::default(),
+      input: InputFilter::default(),
+      predelay: Delay::new((MAX_PREDELAY * sr) as usize + 2),
+      predelay_len: 0.0,
       diffusers,
+      diffusion: DIFFUSION,
       lines,
-      line_len,
-      gains,
+      line_len: [0.0; N],
+      gains: [0.0; N],
       lp: [0.0; N],
-      damp: (-std::f32::consts::TAU * DAMP_HZ / sr).exp(),
+      damp: 0.0,
       mod_depth,
       phase,
       phase_inc,
+      echo: [Delay::new(echo_cap), Delay::new(echo_cap)],
+      echo_len: 1.0,
+    };
+    rv.configure(&ReverbSettings::default());
+    rv
+  }
+
+  pub fn settings(&self) -> &ReverbSettings {
+    &self.settings
+  }
+
+  /// Reshape the room. Takes effect immediately; the tail already in the
+  /// lines carries on.
+  #[allow(clippy::needless_range_loop)]
+  pub fn configure(&mut self, s: &ReverbSettings) {
+    let sr = self.sr;
+    let scale = sr / 44_100.0;
+    let size = s.size.clamp(0.2, 1.0);
+    let rt60 = s.rt60.max(0.05);
+    for i in 0..N {
+      let len = LINE_SAMPLES_44K[i] * scale * size;
+      self.line_len[i] = len;
+      // -60 dB after RT60 seconds: per pass of `len` samples.
+      self.gains[i] = 10f32.powf(-3.0 * len / (rt60 * sr));
     }
+    self.damp = (-std::f32::consts::TAU * s.damp_hz.max(100.0) / sr).exp();
+    self.predelay_len = (s.predelay.clamp(0.0, MAX_PREDELAY) * sr).max(1.0);
+    self.diffusion = s.diffusion.clamp(0.0, 0.8);
+    self.input = InputFilter::new(s.lowpass_hz, s.highpass_hz, sr);
+    self.echo_len = (s.echo_time.clamp(0.001, MAX_ECHO) * sr).max(2.0);
+    self.settings = *s;
   }
 
   /// Run the interleaved-stereo `send` bus through the room and add the wet
@@ -170,6 +314,10 @@ impl Reverb {
   // one index reads more clearly than a five-way zip.
   #[allow(clippy::needless_range_loop)]
   pub fn process(&mut self, send: &[f32], out: &mut [f32]) {
+    if self.settings.mode != ReverbMode::Room {
+      self.process_echo(send, out);
+      return;
+    }
     let in_gain = 1.0 / (N as f32).sqrt();
     let out_gain = WET / (N as f32).sqrt();
     for (s, o) in send
@@ -178,11 +326,14 @@ impl Reverb {
       .iter()
       .zip(out.as_chunks_mut::<2>().0.iter_mut())
     {
-      let x = 0.5 * (s[0] + s[1]);
+      let mut x = 0.5 * (s[0] + s[1]);
+      if !self.input.is_off() {
+        x = self.input.process(x);
+      }
       self.predelay.write(x);
       let mut d = self.predelay.read(self.predelay_len);
       for ap in &mut self.diffusers {
-        d = ap.process(d);
+        d = ap.process(d, self.diffusion);
       }
 
       let mut taps = [0.0f32; N];
@@ -212,6 +363,43 @@ impl Reverb {
       }
       o[0] += l * out_gain;
       o[1] += r * out_gain;
+    }
+  }
+
+  /// The delay characters: a feedback echo (mono, or ping-pong between the
+  /// two lines), damped by the loop low-pass.
+  fn process_echo(&mut self, send: &[f32], out: &mut [f32]) {
+    let fb = self.settings.echo_feedback.clamp(-0.95, 0.95);
+    let pan = self.settings.mode == ReverbMode::PanDelay;
+    for (s, o) in send
+      .as_chunks::<2>()
+      .0
+      .iter()
+      .zip(out.as_chunks_mut::<2>().0.iter_mut())
+    {
+      let mut x = 0.5 * (s[0] + s[1]);
+      if !self.input.is_off() {
+        x = self.input.process(x);
+      }
+      self.predelay.write(x);
+      let x = self.predelay.read(self.predelay_len);
+      let a = self.echo[0].read(self.echo_len);
+      let b = self.echo[1].read(self.echo_len);
+      // The damping low-pass sits in the loop, so each repeat is darker.
+      self.lp[0] = a + self.damp * (self.lp[0] - a);
+      self.lp[1] = b + self.damp * (self.lp[1] - b);
+      if pan {
+        // Left echo first, then right, then left again …
+        self.echo[0].write(x + fb * self.lp[1]);
+        self.echo[1].write(self.lp[0]);
+        o[0] += a * ECHO_WET;
+        o[1] += b * ECHO_WET;
+      } else {
+        self.echo[0].write(x + fb * self.lp[0]);
+        self.echo[1].write(0.0);
+        o[0] += a * ECHO_WET;
+        o[1] += a * ECHO_WET;
+      }
     }
   }
 }
