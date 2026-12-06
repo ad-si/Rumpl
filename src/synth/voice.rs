@@ -392,6 +392,9 @@ pub struct VoiceState {
   /// Per-voice effect-send multipliers (drum-instrument NRPNs).
   pub reverb_send: f32,
   pub chorus_send: f32,
+  /// Stereo position relative to the channel pan (wide variation tones
+  /// spread the keyboard across the field), −1..1.
+  pub pan_offset: f32,
 }
 
 impl Default for VoiceState {
@@ -407,6 +410,7 @@ impl Default for VoiceState {
       tone: None,
       reverb_send: 1.0,
       chorus_send: 1.0,
+      pan_offset: 0.0,
     }
   }
 }
@@ -966,7 +970,7 @@ impl Voice {
     let frames = out.len() / 2;
     let chan_gain = channel.gain();
     let total_gain = self.patch_gain * self.velocity * chan_gain;
-    let (gl, gr) = equal_power_pan(channel.pan);
+    let (gl, gr) = equal_power_pan(channel.pan + self.st.pan_offset);
 
     // Pitch: bend + tuning + what is left of the portamento glide.
     let pitch = channel.bend_semitones() + self.st.glide;
@@ -1133,7 +1137,9 @@ impl Voice {
       }
       VoiceKind::Piano { model: p, bend0 } => {
         // Spread the keyboard across the stereo field around the channel pan.
-        let (gl, gr) = equal_power_pan(channel.pan + 0.35 * p.key_pan());
+        let (gl, gr) = equal_power_pan(
+          channel.pan + 0.35 * p.key_pan() + self.st.pan_offset,
+        );
         p.set_bend(2f32.powf((pitch - *bend0) / 12.0));
         p.cull();
         for i in 0..frames {

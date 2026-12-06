@@ -291,6 +291,10 @@ pub struct Patch {
   /// Soft-clipping drive (tanh) before the filter, for tonal and plucked
   /// voices; 0 = clean.
   pub drive: f32,
+  /// Stereo width: notes are panned by key, up to this far from the
+  /// channel pan at the ends of the keyboard (wide variation tones); 0 =
+  /// every note at the channel pan.
+  pub spread: f32,
 }
 
 impl Patch {
@@ -330,6 +334,7 @@ const BASE: Patch = Patch {
   fx: None,
   leslie: None,
   drive: 0.0,
+  spread: 0.0,
 };
 
 const fn p(
@@ -2289,6 +2294,616 @@ pub fn gm_program_name(program: u8) -> &'static str {
   GM_NAMES[program.min(127) as usize]
 }
 
+// ---------------------------------------------------------------------------
+// Variation tones (GS and GM2 banks)
+// ---------------------------------------------------------------------------
+
+/// The patch for `program` in bank `msb`/`lsb` (as latched at the program
+/// change).
+///
+/// - MSB 0: the GM capital tone (XG LSB banks are not modelled).
+/// - MSB 121 (GM2 melody): variation LSB; an undefined LSB falls back to
+///   the capital tone, as GM2 specifies.
+/// - Other MSBs (GS variation number): an undefined variation falls back to
+///   the nearest lower multiple of 8 (the "sub-capital" tone), then to the
+///   capital tone, as the Sound Canvas does.
+///
+/// Rhythm banks (120, 126, 127) are handled by the caller.
+pub fn bank_patch(program: u8, msb: u8, lsb: u8) -> Patch {
+  let prog = program.min(127);
+  let capital = gm_patch(prog);
+  let var = match msb {
+    0 | 120 | 126 | 127 => None,
+    121 => gm2_variation(prog, lsb),
+    m => gs_variation(prog, m).or_else(|| gs_variation(prog, m & !7)),
+  };
+  var.map_or(capital, |v| v.apply(prog, capital))
+}
+
+/// Name of a variation tone, or `None` if the bank holds the capital tone.
+pub fn bank_name(program: u8, msb: u8, lsb: u8) -> Option<&'static str> {
+  let prog = program.min(127);
+  match msb {
+    121 => gm2_variation(prog, lsb),
+    0 | 120 | 126 | 127 => None,
+    m => gs_variation(prog, m).or_else(|| gs_variation(prog, m & !7)),
+  }
+  .map(|v| v.name(prog))
+}
+
+/// The variation tones rumpl models: each a transformation of the capital
+/// tone of its program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Var {
+  /// Keys spread across the stereo field (GS "…w", GM2 "wide").
+  Wide,
+  /// Softer hammers (GS Piano 1d, GM2 dark grand).
+  Dark,
+  DetunedEp,
+  Ep60s,
+  CoupledHarpsichord,
+  ChurchBell,
+  Carillon,
+  DetunedOrgan,
+  Organ60s,
+  ChurchOctave,
+  ChurchDetuned,
+  AccordionIt,
+  Ukulele,
+  NylonBright,
+  TwelveString,
+  Mandolin,
+  Hawaiian,
+  ChorusGuitar,
+  FunkGuitar,
+  FeedbackGuitar,
+  SynthBass101,
+  SynthBassReso,
+  SynthBassAttack,
+  RubberBass,
+  SlowViolin,
+  Orchestra,
+  SynthStrings3,
+  DarkBrass,
+  Brass2,
+  SynthBrass3,
+  SynthBrass4,
+  PureWave,
+  SineWave,
+  DoctorSolo,
+  TaishoKoto,
+  Castanets,
+  ConcertBassDrum,
+  MelodicTom2,
+  Tom808,
+}
+
+/// GS variation numbers (bank MSB), after the SC-55/SC-88 tone maps.
+fn gs_variation(prog: u8, msb: u8) -> Option<Var> {
+  use Var::*;
+  Some(match (prog, msb) {
+    (0..=3, 8) | (4..=6, 16) | (11 | 12, 8) => Wide,
+    (0, 16) => Dark,
+    (4 | 5, 8) => DetunedEp,
+    (4, 24) => Ep60s,
+    (6, 8) => CoupledHarpsichord,
+    (14, 8) => ChurchBell,
+    (14, 9) => Carillon,
+    (16 | 17, 8) => DetunedOrgan,
+    (16, 16) => Organ60s,
+    (19, 8) => ChurchOctave,
+    (19, 16) => ChurchDetuned,
+    (21, 8) => AccordionIt,
+    (24, 8) => Ukulele,
+    (24, 32) => NylonBright,
+    (25, 8) => TwelveString,
+    (25, 16) => Mandolin,
+    (26, 8) => Hawaiian,
+    (27, 8) => ChorusGuitar,
+    (28, 8) => FunkGuitar,
+    (30, 8) => FeedbackGuitar,
+    (38, 1) => SynthBass101,
+    (38, 8) => SynthBassReso,
+    (39, 8) => SynthBassAttack,
+    (39, 16) => RubberBass,
+    (40, 8) => SlowViolin,
+    (48, 8) => Orchestra,
+    (50, 8) => SynthStrings3,
+    (57 | 60, 1) => DarkBrass,
+    (61, 8) => Brass2,
+    (62, 8) => SynthBrass3,
+    (63, 8) => SynthBrass4,
+    (80 | 81, 1) => PureWave,
+    (80, 8) => SineWave,
+    (81, 8) => DoctorSolo,
+    (107, 8) => TaishoKoto,
+    (115, 8) => Castanets,
+    (116, 8) => ConcertBassDrum,
+    (117, 8) => MelodicTom2,
+    (118, 8) => Tom808,
+    _ => return None,
+  })
+}
+
+/// GM2 melody-bank variations (bank MSB 121, LSB).
+fn gm2_variation(prog: u8, lsb: u8) -> Option<Var> {
+  use Var::*;
+  Some(match (prog, lsb) {
+    (0..=3, 1) | (6, 2) | (11 | 12, 1) => Wide,
+    (0, 2) => Dark,
+    (4 | 5, 1) => DetunedEp,
+    (4, 3) => Ep60s,
+    (6, 1) => CoupledHarpsichord,
+    (14, 1) => ChurchBell,
+    (14, 2) => Carillon,
+    (16 | 17, 1) => DetunedOrgan,
+    (16, 2) => Organ60s,
+    (19, 1) => ChurchOctave,
+    (19, 2) => ChurchDetuned,
+    (21, 1) => AccordionIt,
+    (24, 1) => Ukulele,
+    (24, 3) => NylonBright,
+    (25, 1) => TwelveString,
+    (25, 2) => Mandolin,
+    (26, 1) => Hawaiian,
+    (27, 1) => ChorusGuitar,
+    (28, 1) => FunkGuitar,
+    (30, 1) => FeedbackGuitar,
+    (38, 1) => SynthBass101,
+    (38, 2) => SynthBassReso,
+    (39, 1) => SynthBassAttack,
+    (39, 2) => RubberBass,
+    (40, 1) => SlowViolin,
+    (50, 1) => SynthStrings3,
+    (57 | 60, 1) => DarkBrass,
+    (61, 1) => Brass2,
+    (62, 1) => SynthBrass3,
+    (63, 1) => SynthBrass4,
+    (80 | 81, 1) => PureWave,
+    (80, 2) => SineWave,
+    (81, 2) => DoctorSolo,
+    (107, 1) => TaishoKoto,
+    (115, 1) => Castanets,
+    (116, 1) => ConcertBassDrum,
+    (117, 1) => MelodicTom2,
+    (118, 1) => Tom808,
+    _ => return None,
+  })
+}
+
+/// Stereo width of the wide variations.
+const WIDE: f32 = 0.7;
+
+const COUPLED_HARPSI_STRINGS: &[StringSpec] =
+  &[rank(0.0, 0, 1.0), rank(3.5, 0, 0.75), rank(4.0, 1, 0.45)];
+const TWELVE_STRINGS: &[StringSpec] =
+  &[rank(0.0, 0, 1.0), rank(2.5, 0, 0.55), rank(3.0, 1, 0.5)];
+const MANDOLIN_STRINGS: &[StringSpec] = &[rank(0.0, 0, 1.0), rank(7.0, 0, 0.9)];
+const CHORUS_STRINGS: &[StringSpec] =
+  &[rank(0.0, 0, 1.0), rank(9.0, 0, 0.6), rank(-8.0, 0, 0.5)];
+const ACCORDION_IT_REEDS: &[StringSpec] =
+  &[rank(-22.0, 0, 0.8), rank(0.0, 0, 1.0), rank(21.0, 0, 0.8)];
+
+const DRAWBAR_DETUNED_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Sine, 0.0, 1.0, -1),
+  OscSpec::at(Wave::Sine, 702.0, 0.7, 0),
+  OscSpec::at(Wave::Sine, 709.0, 0.5, 0),
+  OscSpec::at(Wave::Sine, -6.0, 0.7, 0),
+  OscSpec::at(Wave::Sine, 6.0, 0.7, 0),
+  OscSpec::at(Wave::Sine, 7.0, 0.25, 1),
+  click(0.08),
+];
+const PERC_ORGAN_DETUNED_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Sine, 0.0, 0.35, -1),
+  OscSpec::at(Wave::Sine, -6.0, 0.7, 0),
+  OscSpec::at(Wave::Sine, 6.0, 0.7, 0),
+  OscSpec::at(Wave::Sine, 7.0, 0.5, 1),
+  OscSpec::perc(Wave::Sine, 702.0, 1.6, 1, 0.45),
+  click(0.12),
+];
+/// A transistor combo organ: square footages, no rotary cabinet.
+const ORGAN_60S_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Square, 0.0, 0.6, 0),
+  OscSpec::at(Wave::Square, 0.0, 0.35, 1),
+  OscSpec::at(Wave::Triangle, 0.0, 0.5, -1),
+  click(0.05),
+];
+const CHURCH_OCTAVE_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Sine, 0.0, 0.45, -1),
+  OscSpec::at(Wave::Saw, 0.0, 0.7, 0),
+  OscSpec::at(Wave::Triangle, 1.5, 0.6, 0),
+  OscSpec::at(Wave::Triangle, -1.2, 0.8, 1),
+  OscSpec::at(Wave::Saw, 1.0, 0.3, 1),
+  OscSpec::at(Wave::Triangle, 703.0, 0.3, 1),
+  OscSpec::at(Wave::Triangle, 0.8, 0.5, 2),
+  OscSpec::at(Wave::Sine, 701.0, 0.15, 2),
+  OscSpec::perc(Wave::Noise, 0.0, 0.08, 0, 0.06),
+];
+const CHURCH_DETUNED_OSC: &[OscSpec] = &[
+  OscSpec::at(Wave::Sine, 0.0, 0.45, -1),
+  OscSpec::at(Wave::Saw, -5.0, 0.5, 0),
+  OscSpec::at(Wave::Saw, 5.0, 0.5, 0),
+  OscSpec::at(Wave::Triangle, 1.5, 0.6, 0),
+  OscSpec::at(Wave::Triangle, -6.0, 0.5, 1),
+  OscSpec::at(Wave::Triangle, 703.0, 0.3, 1),
+  OscSpec::at(Wave::Triangle, 6.0, 0.3, 2),
+  OscSpec::perc(Wave::Noise, 0.0, 0.08, 0, 0.06),
+];
+const SYNTH_BASS_101_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Square, 0.0, 0.7),
+  OscSpec::at(Wave::Square, 0.0, 0.4, -1),
+];
+const RUBBER_BASS_OSC: &[OscSpec] = &[
+  OscSpec::new(Wave::Triangle, 0.0, 0.8),
+  OscSpec::at(Wave::Sine, 0.0, 0.6, -1),
+];
+const TOM_808: ModalSpec = ModalSpec {
+  modes: &[mode(1.0, 1.0, 1.0), mode(2.0, 0.05, 0.3)],
+  decay: 1.2,
+  key_decay: 0.3,
+  corner: 900.0,
+  hardness: 0.3,
+  click: 0.04,
+  onset: 0.0008,
+  spread_cents: 0.0,
+  pickup: 0.0,
+  damper: 0.0,
+  tremolo_hz: 0.0,
+  tremolo_depth: 0.0,
+};
+
+/// Scale a filter's cutoff and resonance.
+fn scale_filter(
+  f: Option<FilterSpec>,
+  cutoff: f32,
+  res: f32,
+) -> Option<FilterSpec> {
+  f.map(|f| FilterSpec {
+    cutoff: f.cutoff * cutoff,
+    res: f.res * res,
+    ..f
+  })
+}
+
+impl Var {
+  fn name(self, prog: u8) -> &'static str {
+    use Var::*;
+    match self {
+      Wide => match prog {
+        0 => "Piano 1 Wide",
+        1 => "Piano 2 Wide",
+        2 => "Piano 3 Wide",
+        3 => "Honky-tonk Wide",
+        4 => "E.Piano 1 Wide",
+        5 => "E.Piano 2 Wide",
+        6 => "Harpsichord Wide",
+        11 => "Vibraphone Wide",
+        _ => "Marimba Wide",
+      },
+      Dark => "Piano 1 Dark",
+      DetunedEp => {
+        if prog == 4 {
+          "Detuned EP 1"
+        } else {
+          "Detuned EP 2"
+        }
+      }
+      Ep60s => "60's E.Piano",
+      CoupledHarpsichord => "Coupled Harpsichord",
+      ChurchBell => "Church Bell",
+      Carillon => "Carillon",
+      DetunedOrgan => {
+        if prog == 16 {
+          "Detuned Organ 1"
+        } else {
+          "Detuned Organ 2"
+        }
+      }
+      Organ60s => "60's Organ",
+      ChurchOctave => "Church Organ 2",
+      ChurchDetuned => "Church Organ 3",
+      AccordionIt => "Accordion It",
+      Ukulele => "Ukulele",
+      NylonBright => "Nylon Guitar 2",
+      TwelveString => "12-String Guitar",
+      Mandolin => "Mandolin",
+      Hawaiian => "Hawaiian Guitar",
+      ChorusGuitar => "Chorus Guitar",
+      FunkGuitar => "Funk Guitar",
+      FeedbackGuitar => "Feedback Guitar",
+      SynthBass101 => "Synth Bass 101",
+      SynthBassReso => "Synth Bass 3",
+      SynthBassAttack => "Synth Bass 4",
+      RubberBass => "Rubber Bass",
+      SlowViolin => "Slow Violin",
+      Orchestra => "Orchestra",
+      SynthStrings3 => "Synth Strings 3",
+      DarkBrass => {
+        if prog == 57 {
+          "Trombone 2"
+        } else {
+          "French Horn 2"
+        }
+      }
+      Brass2 => "Brass 2",
+      SynthBrass3 => "Synth Brass 3",
+      SynthBrass4 => "Synth Brass 4",
+      PureWave => {
+        if prog == 80 {
+          "Square"
+        } else {
+          "Saw"
+        }
+      }
+      SineWave => "Sine Wave",
+      DoctorSolo => "Doctor Solo",
+      TaishoKoto => "Taisho Koto",
+      Castanets => "Castanets",
+      ConcertBassDrum => "Concert Bass Drum",
+      MelodicTom2 => "Melodic Tom 2",
+      Tom808 => "808 Tom",
+    }
+  }
+
+  /// Build the variation from the capital tone `base` of `prog`.
+  fn apply(self, prog: u8, base: Patch) -> Patch {
+    use Var::*;
+    let mut p = base;
+    match self {
+      Wide => p.spread = WIDE,
+      Dark => {
+        if let Some(s) = p.piano.as_mut() {
+          s.brightness *= 0.55;
+          s.hammer *= 0.6;
+        }
+        p.gain *= 1.1;
+      }
+      DetunedEp => {
+        if let Some(s) = p.modal.as_mut() {
+          s.spread_cents = s.spread_cents.max(0.0) + 9.0;
+        }
+        // The beating doublets lose some of the attack peak.
+        p.gain *= if prog == 4 { 1.24 } else { 1.29 };
+      }
+      Ep60s => {
+        if let Some(s) = p.modal.as_mut() {
+          s.pickup *= 0.3;
+          s.corner *= 0.6;
+          s.decay *= 0.7;
+        }
+        p.gain *= 1.15;
+      }
+      CoupledHarpsichord => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.strings = COUPLED_HARPSI_STRINGS;
+        }
+        p.gain *= 1.01;
+      }
+      ChurchBell => {
+        if let Some(s) = p.modal.as_mut() {
+          s.decay *= 1.8;
+          s.corner *= 0.7;
+          s.spread_cents = 2.0;
+        }
+      }
+      Carillon => {
+        if let Some(s) = p.modal.as_mut() {
+          s.decay *= 0.6;
+          s.corner *= 1.4;
+          s.hardness = 0.8;
+        }
+        p.gain *= 1.06;
+      }
+      DetunedOrgan => {
+        p.oscs = if prog == 16 {
+          DRAWBAR_DETUNED_OSC
+        } else {
+          PERC_ORGAN_DETUNED_OSC
+        };
+        p.gain *= if prog == 16 { 1.02 } else { 0.89 };
+      }
+      Organ60s => {
+        p.oscs = ORGAN_60S_OSC;
+        p.filter = lp(3_500.0, 0.7, 0.3, 0.0);
+        p.leslie = None;
+        p.lfo = vibrato(6.0, 0.003, 0.0);
+        p.gain *= 0.8;
+      }
+      ChurchOctave => {
+        p.oscs = CHURCH_OCTAVE_OSC;
+        p.gain *= 0.95;
+      }
+      ChurchDetuned => {
+        p.oscs = CHURCH_DETUNED_OSC;
+        p.gain *= 0.74;
+      }
+      AccordionIt => {
+        if let Some(s) = p.reed.as_mut() {
+          s.reeds = ACCORDION_IT_REEDS;
+        }
+      }
+      Ukulele => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.decay *= 0.45;
+          s.damp *= 0.5;
+          s.pluck_pos = 0.2;
+        }
+        p.filter = scale_filter(p.filter, 1.5, 1.0);
+        p.gain *= 1.20;
+      }
+      NylonBright => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.damp *= 0.6;
+        }
+        p.filter = scale_filter(p.filter, 1.4, 1.0);
+      }
+      TwelveString => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.strings = TWELVE_STRINGS;
+        }
+        p.gain *= 1.31;
+      }
+      Mandolin => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.strings = MANDOLIN_STRINGS;
+          s.decay *= 0.45;
+          s.damp *= 0.5;
+          s.pluck_pos = 0.1;
+        }
+        p.filter = scale_filter(p.filter, 1.1, 1.0);
+        p.gain *= 1.28;
+      }
+      Hawaiian => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.decay *= 1.8;
+          s.damp *= 0.5;
+        }
+        p.filter = scale_filter(p.filter, 1.5, 1.0);
+        p.drive = 0.0;
+        p.gain *= 1.17;
+      }
+      ChorusGuitar => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.strings = CHORUS_STRINGS;
+        }
+        p.gain *= 1.17;
+      }
+      FunkGuitar => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.decay *= 0.6;
+          s.damp *= 0.5;
+        }
+        p.filter = scale_filter(p.filter, 1.4, 1.3);
+        p.drive *= 1.4;
+      }
+      FeedbackGuitar => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.decay *= 3.0;
+          s.damper *= 2.0;
+        }
+        p.drive *= 1.2;
+      }
+      SynthBass101 => {
+        p.oscs = SYNTH_BASS_101_OSC;
+        p.filter = lpv(600.0, 1.4, 0.3, 0.6, 0.8);
+        p.gain *= 0.85;
+      }
+      SynthBassReso => {
+        p.filter = scale_filter(p.filter, 0.8, 1.8);
+        p.gain *= 0.95;
+      }
+      SynthBassAttack => {
+        p.env.decay *= 0.4;
+        p.env.sustain *= 0.6;
+        p.filter = p.filter.map(|f| FilterSpec {
+          env_amount: 1.0,
+          ..f
+        });
+        p.gain *= 1.50;
+      }
+      RubberBass => {
+        p.oscs = RUBBER_BASS_OSC;
+        p.filter = lpv(700.0, 0.9, 0.3, 0.4, 0.6);
+        p.env.attack = 0.01;
+        p.gain *= 1.34;
+      }
+      SlowViolin => {
+        if let Some(s) = p.bowed.as_mut() {
+          s.attack *= 5.0;
+          s.vibrato_delay *= 2.0;
+        }
+      }
+      Orchestra => {
+        if let Some(s) = p.bowed.as_mut() {
+          s.attack *= 0.8;
+          s.release *= 1.5;
+        }
+        p.spread = 0.5;
+        p.gain *= 1.53;
+      }
+      SynthStrings3 => {
+        p.env.attack = 0.3;
+        p.env.release *= 1.5;
+        p.filter = scale_filter(p.filter, 0.7, 1.2);
+        p.gain *= 0.99;
+      }
+      DarkBrass => {
+        if let Some(s) = p.wind.as_mut() {
+          s.cutoff *= 0.7;
+          s.brassy *= 0.7;
+        }
+        p.gain *= 0.78;
+      }
+      Brass2 => {
+        if let Some(s) = p.wind.as_mut() {
+          s.cutoff *= 1.4;
+          s.brassy *= 1.3;
+        }
+        p.gain *= 1.23;
+      }
+      SynthBrass3 => {
+        p.env.attack = 0.01;
+        p.filter = scale_filter(p.filter, 1.4, 1.3);
+        p.gain *= 0.99;
+      }
+      SynthBrass4 => {
+        p.env.attack = 0.15;
+        p.filter = scale_filter(p.filter, 0.8, 1.0);
+        p.gain *= 0.99;
+      }
+      PureWave => {
+        p.filter = None;
+        p.gain *= 1.00;
+      }
+      SineWave => {
+        p.oscs = SINE;
+        p.filter = None;
+        p.gain *= 1.4;
+      }
+      DoctorSolo => {
+        p.filter = lpv(1_800.0, 2.2, 0.5, 0.7, 0.8);
+        p.lfo = vibrato(5.5, 0.008, 0.4);
+        p.gain *= 0.97;
+      }
+      TaishoKoto => {
+        if let Some(s) = p.pluck.as_mut() {
+          s.buzz = 0.012;
+          s.hf_decay *= 1.8;
+        }
+        p.filter = scale_filter(p.filter, 1.6, 1.0);
+        p.gain *= 0.99;
+      }
+      Castanets => {
+        if let Some(s) = p.modal.as_mut() {
+          s.decay *= 0.35;
+          s.corner *= 2.0;
+          s.click *= 1.5;
+        }
+        p.gain *= 1.71;
+      }
+      ConcertBassDrum => {
+        if let Some(s) = p.modal.as_mut() {
+          s.decay *= 2.5;
+          s.corner *= 0.6;
+          s.click *= 0.5;
+        }
+        p.gain *= 0.76;
+      }
+      MelodicTom2 => {
+        if let Some(s) = p.modal.as_mut() {
+          s.decay *= 0.6;
+          s.corner *= 1.4;
+        }
+        p.gain *= 1.29;
+      }
+      Tom808 => {
+        p = modal(0.71, TOM_808);
+      }
+    }
+    p
+  }
+}
+
 #[rustfmt::skip]
 static GM_NAMES: [&str; 128] = [
   // 0-7 Piano
@@ -2869,8 +3484,22 @@ pub(crate) mod sound_tests {
     hold: f32,
     len: f32,
   ) -> Vec<f32> {
+    render_banked(program, (0, 0), note, velocity, hold, len)
+  }
+
+  /// `render` from bank (MSB, LSB).
+  fn render_banked(
+    program: u8,
+    bank: (u8, u8),
+    note: u8,
+    velocity: u8,
+    hold: f32,
+    len: f32,
+  ) -> Vec<f32> {
     let mut s = Synth::new(SR);
     s.channels[0].reverb = 0.0;
+    s.control_change(0, 0, bank.0);
+    s.control_change(0, 32, bank.1);
     s.program_change(0, program);
     s.note_on(0, note, velocity);
     let mut out = Vec::new();
@@ -2888,6 +3517,99 @@ pub(crate) mod sound_tests {
       n += block;
     }
     out
+  }
+
+  /// Render one note of `program` from bank `msb`/`lsb` (interleaved
+  /// stereo).
+  fn render_bank(program: u8, msb: u8, lsb: u8, note: u8) -> Vec<f32> {
+    let mut s = Synth::new(SR);
+    s.control_change(0, 91, 0);
+    s.control_change(0, 0, msb);
+    s.control_change(0, 32, lsb);
+    s.program_change(0, program);
+    s.note_on(0, note, 100);
+    let mut out = vec![0.0f32; (1.2 * SR) as usize * 2];
+    let (held, rest) = out.split_at_mut((0.8 * SR) as usize * 2);
+    for b in held.chunks_mut(1024) {
+      s.render(b);
+    }
+    s.note_off(0, note);
+    for b in rest.chunks_mut(1024) {
+      s.render(b);
+    }
+    out
+  }
+
+  /// RMS of the loudest 200 ms (interleaved stereo), as the drum kits are
+  /// level-matched.
+  fn loudest(x: &[f32]) -> f32 {
+    let w = (0.2 * SR) as usize * 2;
+    x.chunks(w / 4)
+      .enumerate()
+      .map(|(i, _)| {
+        let a = i * w / 4;
+        rms(&x[a..(a + w).min(x.len())])
+      })
+      .fold(0.0, f32::max)
+  }
+
+  #[test]
+  fn variation_tones_sound_differ_and_are_level_matched() {
+    let mut banks: Vec<(u8, u8, u8)> = Vec::new();
+    for prog in 0..128u8 {
+      for msb in 1..128u8 {
+        if !matches!(msb, 120 | 121 | 126 | 127)
+          && super::gs_variation(prog, msb).is_some()
+        {
+          banks.push((prog, msb, 0));
+        }
+      }
+      for lsb in 1..128u8 {
+        if super::gm2_variation(prog, lsb).is_some() {
+          banks.push((prog, 121, lsb));
+        }
+      }
+    }
+    assert!(banks.len() > 60, "{} variations", banks.len());
+    for (prog, msb, lsb) in banks {
+      let note = if (115..=118).contains(&prog) { 48 } else { 60 };
+      let capital = render_bank(prog, 0, 0, note);
+      let var = render_bank(prog, msb, lsb, note);
+      let name = super::bank_name(prog, msb, lsb).unwrap();
+      let (rc, rv) = (loudest(&capital), loudest(&var));
+      assert!(rv > 0.0, "{name} ({prog} {msb}/{lsb}) is silent");
+      let db = 20.0 * (rv / rc).log10();
+      assert!(
+        db.abs() < 3.0,
+        "{name} ({prog} {msb}/{lsb}) is {db:.1} dB from the capital tone"
+      );
+      let diff: Vec<f32> =
+        capital.iter().zip(&var).map(|(a, b)| a - b).collect();
+      assert!(
+        rms(&diff) > 0.01 * rms(&capital),
+        "{name} ({prog} {msb}/{lsb}) sounds like the capital tone"
+      );
+    }
+  }
+
+  #[test]
+  fn undefined_variations_fall_back() {
+    use super::bank_name;
+    // GS: variation 9 of Piano 1 falls back to the sub-capital 8 (Piano 1
+    // Wide); variation 3 to the capital tone.
+    assert_eq!(bank_name(0, 9, 0), Some("Piano 1 Wide"));
+    assert_eq!(bank_name(0, 3, 0), None);
+    // Tubular bells: 8 Church Bell, 9 Carillon.
+    assert_eq!(bank_name(14, 9, 0), Some("Carillon"));
+    // GM2: an undefined LSB is the capital tone.
+    assert_eq!(bank_name(0, 121, 7), None);
+    assert_eq!(bank_name(4, 121, 1), Some("Detuned EP 1"));
+    // A variation needs a program change to take effect.
+    let mut s = Synth::new(SR);
+    s.control_change(0, 0, 8);
+    assert_eq!(s.channels[0].bank, (0, 0));
+    s.program_change(0, 0);
+    assert_eq!(s.channels[0].bank, (8, 0));
   }
 
   fn rms(x: &[f32]) -> f32 {
@@ -3102,13 +3824,24 @@ pub(crate) mod sound_tests {
       (78, &[74, 100]),    // whistle
       (79, &[60, 89]),     // ocarina
     ];
-    for &(prog, notes) in ranges {
+    // Variation tones that reshape a waveguide (GS banks).
+    let variations: &[(u8, u8, &[u8])] = &[
+      (40, 8, &[55, 74, 93]), // slow violin
+      (57, 1, &[40, 72]),     // trombone 2
+      (60, 1, &[36, 77]),     // French horn 2
+      (61, 8, &[45, 79]),     // brass 2
+    ];
+    let cases = ranges
+      .iter()
+      .map(|&(p, n)| (p, 0u8, n))
+      .chain(variations.iter().copied());
+    for (prog, msb, notes) in cases {
       for &note in notes {
         for vel in [35u8, 120] {
-          let x = render(prog, note, vel, 1.0, 1.0);
+          let x = render_banked(prog, (msb, 0), note, vel, 1.0, 1.0);
           let seg = &x[(0.35 * SR) as usize..(0.95 * SR) as usize];
           let f = 440.0 * 2f32.powf((note as f32 - 69.0) / 12.0);
-          let tag = format!("program {prog} note {note} vel {vel}");
+          let tag = format!("program {prog} bank {msb} note {note} vel {vel}");
           assert!(rms(seg) > 1e-4, "{tag}: silent ({})", rms(seg));
           let cents = 1200.0 * (pitch_near(seg, f) / f).log2();
           assert!(cents.abs() < 12.0, "{tag}: {cents:+.1} cents");

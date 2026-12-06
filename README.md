@@ -124,15 +124,18 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
 
 - Channel messages: note on/off with velocity and release velocity,
   program change, pitch bend, channel and polyphonic pressure.
-- Controllers: bank select (0/32: GM2/XG drum banks switch a channel to
-  drums; other banks fall back to the GM sound), modulation (1), breath (2),
-  foot (4, hi-hat pedal on drum channels), portamento time/switch/control
-  (5/65/84), data entry and increment/decrement (6/38/96/97), volume (7),
-  pan (10), expression (11), sustain/sostenuto/soft pedals (64/66/67), sound
+- Controllers: bank select (0/32: GM2/XG drum banks switch a channel to drums;
+  GS variation banks (MSB 1–63) and GM2 variation banks (MSB 121, LSB 1–9)
+  select the variation tones rumpl models — about 40, e.g. 12-string,
+  mandolin, detuned and 60s organs, church bell, carillon, synth bass 101,
+  orchestra; others fall back to the capital tone), modulation (1), breath
+  (2), foot (4, hi-hat pedal on drum channels), portamento time/switch/control
+  (5/65/84), data entry and increment/decrement (6/38/96/97), volume (7), pan
+  (10), expression (11), sustain/sostenuto/soft pedals (64/66/67), sound
   controllers 71–78 (resonance, release, attack, brightness, decay, vibrato
-  rate/depth/delay), reverb, chorus and delay/variation sends (91/93/94), all sound off, reset
-  all controllers, all notes off, omni (as all notes off), mono/poly
-  (120–127).
+  rate/depth/delay), reverb, chorus and delay/variation sends (91/93/94), all
+  sound off, reset all controllers, all notes off, omni (as all notes off),
+  mono/poly (120–127).
 - RPNs: pitch-bend range, fine and coarse tuning, modulation depth range.
   GS/XG NRPNs: vibrato, cutoff/resonance, envelope, and per-key drum pitch,
   level, pan, reverb and chorus send.

@@ -80,6 +80,9 @@ pub struct Channel {
   pub is_drums: bool,
   pub bank_msb: u8,
   pub bank_lsb: u8,
+  /// Bank (MSB, LSB) latched by the last program change: selects GS / GM2
+  /// variation tones.
+  pub bank: (u8, u8),
   /// Parameter-number selection and the RPN values (14-bit).
   pub param: Param,
   pub rpn_msb: u8,
@@ -141,6 +144,7 @@ impl Channel {
       is_drums: index == 9,
       bank_msb: 0,
       bank_lsb: 0,
+      bank: (0, 0),
       param: Param::None,
       rpn_msb: 0x7F,
       rpn_lsb: 0x7F,
@@ -153,6 +157,11 @@ impl Channel {
       master_tune: 0.0,
       drum_notes: Box::new([DrumNote::default(); 128]),
     }
+  }
+
+  /// The melodic patch of the current program and bank.
+  pub fn patch(&self) -> crate::synth::patches::Patch {
+    crate::synth::patches::bank_patch(self.program, self.bank.0, self.bank.1)
   }
 
   /// Combined linear gain from CC7 × CC11. MIDI volume and expression are

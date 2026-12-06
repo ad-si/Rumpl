@@ -469,6 +469,11 @@ const FEATURES: &[Feature] = &[
     "XG: reverb types Hall 1, Room 1, Stage, Plate; chorus, celeste and flanger; then the variation effect as a system effect fed by CC94 (Delay L,C,R, Echo, Cross Delay) and inserted on one part.",
     xg_variation,
   ),
+  (
+    "36-variation-banks",
+    "Bank select variations, each after its capital tone: GS (MSB 8/16) and GM2 (MSB 121, LSB 1/2) — 12-string and mandolin, detuned and 60s organ, church bell and carillon, synth bass 101; then GS orchestra.",
+    variation_banks,
+  ),
 ];
 
 /// Names (without extension) and descriptions of the feature demos.
@@ -1366,6 +1371,41 @@ fn xg_variation() -> Demo {
   d.program(57.5, 1, ORGAN);
   d.chord(58.0, 6.0, 1, &[55, 59, 62, 67], 90);
   d.line(58.0, 1.0, 0.25, 0, &[79, 76, 74, 72, 74, 76], 90);
+  d
+}
+
+fn variation_banks() -> Demo {
+  let mut d = Demo::new(110);
+  const GUITAR: &[u8] = &[52, 57, 62, 67, 71, 76];
+  const BELL: &[u8] = &[60, 67];
+  const BASS: &[u8] = &[36, 43, 48, 36];
+  // (bank MSB, bank LSB, program, keys, chord?): each variation after its
+  // capital tone.
+  let tones: [(u8, u8, u8, &[u8], bool); 12] = [
+    (0, 0, 25, GUITAR, false),
+    (8, 0, 25, GUITAR, false),  // GS 12-string
+    (16, 0, 25, GUITAR, false), // GS mandolin
+    (0, 0, ORGAN, &[48, 55, 60, 64, 67], true),
+    (8, 0, ORGAN, &[48, 55, 60, 64, 67], true), // GS detuned organ
+    (16, 0, ORGAN, &[48, 55, 60, 64, 67], true), // GS 60s organ
+    (121, 0, 14, BELL, false),
+    (121, 1, 14, BELL, false), // GM2 church bell
+    (121, 2, 14, BELL, false), // GM2 carillon
+    (0, 0, 38, BASS, false),
+    (1, 0, 38, BASS, false), // GS synth bass 101
+    (8, 0, STRINGS, &[43, 55, 62, 67, 71], true), // GS orchestra
+  ];
+  for (i, &(msb, lsb, prog, keys, chord)) in tones.iter().enumerate() {
+    let t = i as f64 * 5.0;
+    d.cc(t, 0, 0, msb);
+    d.cc(t, 0, 32, lsb);
+    d.program(t, 0, prog);
+    if chord {
+      d.chord(t + 0.5, 3.5, 0, keys, 90);
+    } else {
+      d.line(t + 0.5, 0.5, 0.45, 0, keys, 96);
+    }
+  }
   d
 }
 

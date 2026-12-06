@@ -155,7 +155,7 @@ impl Synth {
     let glide_rate = portamento_rate(ch.portamento_time);
 
     let ch = &self.channels[ch_idx];
-    let p = shape_patch(patches::gm_patch(ch.program), ch);
+    let p = shape_patch(ch.patch(), ch);
     let bend = ch.bend_semitones() + glide.unwrap_or(0.0);
     let mut voice = if p.piano.is_some() {
       Voice::new_piano(self.sr, channel, note, vel, &p, bend, self.sample_clock)
@@ -183,6 +183,11 @@ impl Synth {
     };
     if let Some(g) = glide {
       voice.set_glide(g, glide_rate);
+    }
+    if p.spread != 0.0 {
+      // Wide tones: the keyboard spreads from left to right.
+      voice.st.pan_offset =
+        p.spread * ((note as f32 - 64.0) / 40.0).clamp(-1.0, 1.0);
     }
     self.add_voice(voice);
   }
@@ -303,10 +308,11 @@ impl Synth {
   pub fn program_change(&mut self, channel: u8, program: u8) {
     let ch = &mut self.channels[channel as usize];
     ch.program = program;
+    ch.bank = (ch.bank_msb, ch.bank_lsb);
     // Bank select takes effect here: GM2 rhythm (120) / XG drum (127) and
     // SFX-kit (126) banks make the channel a rhythm channel, GM2 melody (121)
-    // a melodic one. Other banks (GS/XG variations) fall back to the GM
-    // capital tone.
+    // a melodic one. The latched bank picks GS / GM2 variation tones
+    // (`patches::bank_patch`); banks without one play the capital tone.
     match ch.bank_msb {
       120 | 127 => ch.is_drums = true,
       126 => {
@@ -773,7 +779,7 @@ impl Synth {
         }
       }
       if !ch.is_drums
-        && let Some(spec) = patches::gm_patch(ch.program).leslie
+        && let Some(spec) = ch.patch().leslie
       {
         let (gl, gr) = voice::equal_power_pan(ch.pan);
         let fast = spec.fast || ch.mod_wheel >= 0.5;
