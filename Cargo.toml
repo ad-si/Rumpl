@@ -20,7 +20,7 @@ required-features = ["cli", "play"]
 
 [features]
 default = ["cli", "play"]
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:crossterm"]
 play = ["dep:cpal", "dep:ringbuf"]
 
 [dependencies]
@@ -28,6 +28,7 @@ clap = { version = "4", features = ["derive"], optional = true }
 midly = "0.5"
 cpal = { version = "0.15", optional = true }
 ringbuf = { version = "0.4", optional = true }
+crossterm = { version = "0.29", optional = true }
 anyhow = "1"
 
 [profile.release]

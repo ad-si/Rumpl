@@ -1,4 +1,5 @@
 mod cli;
+mod ui;
 
 use anyhow::Result;
 use clap::Parser;
@@ -13,11 +14,26 @@ fn main() -> Result<()> {
       file,
       gain,
       tail,
+      start,
+      looping,
+      quiet,
       soundfont,
     } => {
       warn_soundfont(soundfont.as_deref());
       let seq = midi::load(&file)?;
-      output::play::play(seq, gain, tail)?;
+      if start > seq.duration {
+        anyhow::bail!(
+          "--start {start:.1} s is past the end of the song ({:.1} s)",
+          seq.duration
+        );
+      }
+      let opts = output::play::PlayOptions {
+        gain,
+        tail_seconds: tail,
+        start,
+        looping,
+      };
+      ui::run(output::play::Player::start(seq, opts)?, quiet)?;
     }
     cli::Cmd::Info { file } => {
       let info = midi::info(&file)?;

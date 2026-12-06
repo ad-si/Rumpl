@@ -53,7 +53,11 @@ pub struct TimedEvent {
 
 pub struct Sequence {
   pub events: Vec<TimedEvent>,
+  /// Time of the last event, seconds.
   pub duration: f64,
+  /// Musical end: the latest End-of-Track, at least `duration`. Playback
+  /// loops here.
+  pub end: f64,
 }
 
 /// Read and parse a Standard MIDI File into a [`Sequence`].
@@ -390,6 +394,13 @@ pub fn parse(bytes: &[u8]) -> Result<Sequence> {
   // Stable sort by tick — preserves original event order within a tick.
   events.sort_by_key(|(t, _)| *t);
 
+  // The latest End-of-Track usually sits on the final bar line, after the
+  // last note-off: the loop point.
+  let end_tick = events
+    .iter()
+    .filter(|(_, e)| matches!(e, Event::EndOfTrack))
+    .map(|(t, _)| *t)
+    .max();
   let mut timed: Vec<TimedEvent> = events
     .into_iter()
     .filter_map(|(tick, e)| match e {
@@ -402,10 +413,12 @@ pub fn parse(bytes: &[u8]) -> Result<Sequence> {
     .collect();
 
   let duration = timed.last().map(|e| e.time).unwrap_or(0.0);
+  let end = end_tick.map_or(duration, |t| tick_to_seconds(t).max(duration));
   timed.shrink_to_fit();
   Ok(Sequence {
     events: timed,
     duration,
+    end,
   })
 }
 

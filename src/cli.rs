@@ -15,6 +15,9 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
   /// Play a MIDI file in real time.
+  ///
+  /// In a terminal: space pauses, ←/→ seek 5 s, ↑/↓ seek 30 s, Home (or 0)
+  /// restarts, l toggles looping, q quits.
   Play {
     /// Input .mid file
     file: PathBuf,
@@ -24,6 +27,15 @@ pub enum Cmd {
     /// Seconds of tail rendered after the last event
     #[arg(long, default_value_t = 3.0)]
     tail: f32,
+    /// Start position: seconds (`75.5`), `m:ss` or `h:mm:ss`
+    #[arg(long, value_parser = parse_time, default_value = "0")]
+    start: f64,
+    /// Loop from the start position to the end of the song until quit
+    #[arg(long = "loop")]
+    looping: bool,
+    /// Don't show the position and the key help
+    #[arg(long, short)]
+    quiet: bool,
     /// Accepted but ignored — rumpl does not use SoundFonts.
     #[arg(long, hide = true)]
     soundfont: Option<PathBuf>,
@@ -87,6 +99,23 @@ pub enum Format {
   F32,
 }
 
+/// Parse `75.5`, `1:15.5` or `1:01:15.5` as seconds.
+fn parse_time(s: &str) -> Result<f64, String> {
+  let err = || format!("expected seconds, `m:ss` or `h:mm:ss`, got `{s}`");
+  let mut secs = 0.0;
+  for (i, part) in s.split(':').enumerate() {
+    if i > 2 {
+      return Err(err());
+    }
+    let v: f64 = part.trim().parse().map_err(|_| err())?;
+    if !v.is_finite() || v < 0.0 {
+      return Err(err());
+    }
+    secs = secs * 60.0 + v;
+  }
+  Ok(secs)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum DemoTarget {
   Program(u8),
@@ -129,5 +158,20 @@ fn parse_demo_target(s: &str) -> Result<DemoTarget, String> {
     _ => Err(format!(
       "expected a GM program number (0..127), `drums`, `drum:<key>`, `kit:<program>` or `features`, got `{s}`"
     )),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parses_times() {
+    assert_eq!(parse_time("75.5"), Ok(75.5));
+    assert_eq!(parse_time("1:15.5"), Ok(75.5));
+    assert_eq!(parse_time("1:01:15"), Ok(3675.0));
+    assert!(parse_time("1:2:3:4").is_err());
+    assert!(parse_time("-3").is_err());
+    assert!(parse_time("x").is_err());
   }
 }

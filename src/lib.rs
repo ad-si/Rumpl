@@ -13,9 +13,13 @@
 //!   dithered 16-bit WAV; [`output::render::render_to_path`] and
 //!   [`output::render::render_to_writer`] take [`output::render::RenderOptions`]
 //!   for 24-bit or float output and write to any file or `Write` (stdout).
-//! - `output::play::play` — play a sequence in real time. Only available
-//!   with the `play` feature, which uses [cpal](https://crates.io/crates/cpal)
-//!   and on Linux needs the ALSA development headers (`libasound2-dev`).
+//! - `output::play::play` — play a sequence in real time, and
+//!   `output::play::Player` for background playback with pause, seek, loop
+//!   and position. Only available with the `play` feature, which uses
+//!   [cpal](https://crates.io/crates/cpal) and on Linux needs the ALSA
+//!   development headers (`libasound2-dev`).
+//! - [`sequencer::Sequencer`] and [`synth::Synth`] — drive the synth
+//!   yourself, block by block, with seek and loop.
 //!
 //! To use it as a library without the CLI dependencies:
 //!

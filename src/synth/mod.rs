@@ -592,7 +592,7 @@ impl Synth {
 
   /// GM / GM2 System On, GS reset, XG System On: every channel back to its
   /// power-on state.
-  fn reset(&mut self) {
+  pub fn reset(&mut self) {
     for c in 0..16u8 {
       self.all_notes_off(c);
     }

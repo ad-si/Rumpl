@@ -22,6 +22,7 @@ cargo install --path .
 
 ```sh
 rumpl play   file.mid               # real-time playback
+rumpl play   file.mid --start 1:30 --loop
 rumpl render file.mid               # render to file.wav alongside the input
 rumpl render file.mid out.wav       # offline render to 44.1 kHz / 16-bit stereo WAV
 rumpl render file.mid - | sox -t wav - out.flac   # render to stdout
@@ -38,6 +39,18 @@ Flags:
 - `--gain <f32>` — master gain (default `0.8`)
 - `--sample-rate <u32>` — render sample rate (default `44100`)
 - `--tail <f32>` — render seconds of release tail after last note-off (default `3.0`)
+
+`play`:
+
+- `--start <time>` — start position: seconds, `m:ss` or `h:mm:ss`
+- `--loop` — loop from the start position to the end of the song
+- `-q`, `--quiet` — no status line
+
+While playing in a terminal a status line shows the position, the length
+and a progress bar. Keys: space or `p` pause, `←`/`→` seek 5 s,
+`↓`/`↑` seek 30 s, `Home` or `0` back to the start, `l` toggle the loop,
+`q`/`Esc` quit. Seeking chases controllers, programs and SysEx, so a jump
+into the middle of a song sounds the same as playing up to it.
 
 `render`:
 
@@ -62,6 +75,8 @@ let seq = rumpl::midi::load(Path::new("song.mid"))?;
 rumpl::output::play::play(seq, 0.8, 3.0)?; // gain, tail seconds; blocks until done
 ```
 
+`output::play::Player` plays in the background with `pause`, `seek`,
+`set_looping` and `position`.
 To render to a file instead:
 `rumpl::output::render::render_to_wav(&seq, Path::new("song.wav"), 44_100, 0.8, 3.0)?`,
 or `render_to_path` / `render_to_writer` with `RenderOptions`
