@@ -450,7 +450,7 @@ impl Tone {
     for f in &mut self.lp {
       f.set(cutoff, res);
     }
-    for frame in buf.chunks_exact_mut(2) {
+    for frame in buf.as_chunks_mut::<2>().0 {
       for (c, x) in frame.iter_mut().enumerate() {
         let mut y = self.lp[c].tick(*x);
         y += shelf * self.hp[c].tick(y);
@@ -957,7 +957,7 @@ impl Voice {
     if from != 1.0 || target != 1.0 {
       // Ramp over the block so controller steps don't click.
       let n = (buf.len() / 2).max(1) as f32;
-      for (i, frame) in buf.chunks_exact_mut(2).enumerate() {
+      for (i, frame) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let g = from + (target - from) * (i + 1) as f32 / n;
         frame[0] *= g;
         frame[1] *= g;

@@ -251,7 +251,7 @@ impl Delay {
     let sr = self.sr;
     let s = self.settings;
     let filtered = !self.input.is_off();
-    for (x, o) in send.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
+    for (x, o) in send.as_chunks::<2>().0.iter().zip(out.chunks_exact_mut(2)) {
       let (mut l, mut r) = (x[0], x[1]);
       if filtered {
         // One filter on the mono sum is enough for the GS delay; stereo

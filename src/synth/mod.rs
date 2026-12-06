@@ -565,7 +565,7 @@ impl Synth {
         slot @ (1 | 2),
         rest @ ..,
       ] => {
-        for pv in rest.chunks_exact(2) {
+        for pv in rest.as_chunks::<2>().0 {
           self.fx.gm2_set(*slot, pv[0], pv[1]);
         }
         self.apply_effects();
@@ -842,7 +842,7 @@ impl Synth {
       (1.0 - self.master_balance).min(1.0),
       (1.0 + self.master_balance).min(1.0),
     );
-    for frame in out.chunks_exact_mut(2) {
+    for frame in out.as_chunks_mut::<2>().0 {
       // Soft clip to avoid harsh distortion on dense passages.
       frame[0] = soft_clip(frame[0] * mg * bl);
       frame[1] = soft_clip(frame[1] * mg * br);

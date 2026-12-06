@@ -144,7 +144,7 @@ impl Chorus {
     } else if self.quiet >= self.tail {
       return;
     }
-    for (x, o) in send.chunks_exact(2).zip(out.chunks_exact_mut(2)) {
+    for (x, o) in send.as_chunks::<2>().0.iter().zip(out.chunks_exact_mut(2)) {
       let mut wet = [0.0f32; 2];
       for &v in self.taps {
         let ph = self.phase[v] * TAU;
