@@ -31,9 +31,10 @@ pub fn play(seq: Sequence, gain: f32, tail_seconds: f32) -> Result<()> {
     .context("default output config")?;
   let sample_format = supported.sample_format();
   let mut config: StreamConfig = supported.into();
-  // Force stereo where supported.
-  if config.channels < 2 {
-    return Err(anyhow!("audio device has < 2 channels"));
+  // The synth renders stereo; `fill` downmixes it for mono devices and
+  // fans it out to devices with more channels.
+  if config.channels == 0 {
+    return Err(anyhow!("audio device has no output channels"));
   }
   let channels = config.channels as usize;
   let sr = config.sample_rate.0;
