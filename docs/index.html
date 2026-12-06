@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rumpl – listen</title>
+<meta name="description" content="Audio demos of rumpl, a sample-free General MIDI synthesizer.">
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1d1d1f;
+    --muted: #6e6e73;
+    --bg: #fbfbfd;
+    --card: #fff;
+    --line: #e2e2e7;
+    --accent: #c2410c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #f2f2f4;
+      --muted: #9a9aa2;
+      --bg: #111114;
+      --card: #1b1b20;
+      --line: #2c2c33;
+      --accent: #fb923c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--fg);
+    background: var(--bg);
+  }
+  main { max-width: 72rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  h1 { font-size: 2.2rem; margin: 0 0 .25rem; }
+  h2 { margin: 2.5rem 0 .25rem; }
+  h3 { margin: 1.5rem 0 .5rem; font-size: 1rem; color: var(--muted); }
+  p { margin: .5rem 0; }
+  a { color: var(--accent); }
+  .lead { color: var(--muted); max-width: 46rem; }
+  .grid {
+    display: grid;
+    gap: .75rem;
+    grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
+    list-style: none;
+    padding: 0;
+    margin: .75rem 0 0;
+  }
+  .grid.wide { grid-template-columns: repeat(auto-fill, minmax(24rem, 1fr)); }
+  .item {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: .6rem;
+    padding: .6rem .75rem .5rem;
+  }
+  .item.playing { border-color: var(--accent); }
+  .head { display: flex; justify-content: space-between; gap: .5rem; align-items: baseline; }
+  .name { font-weight: 600; }
+  .num { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: .35rem; font-weight: 400; }
+  .mid { font-size: .8rem; white-space: nowrap; }
+  .desc { color: var(--muted); font-size: .9rem; margin: .15rem 0 0; }
+  audio { width: 100%; height: 2.25rem; margin-top: .4rem; display: block; }
+  footer { margin-top: 3rem; color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Rumpl</h1>
+  <p class="lead">
+    A sample-free General MIDI player and renderer.
+    Every sound below is generated algorithmically – physical models of
+    strings, pianos, bars, bores and drums, plus oscillators and filters –
+    with no SoundFont or sample library.
+    Each clip is rumpl rendering a demo MIDI file.
+    Source, install instructions and docs:
+    <a href="https://github.com/ad-si/Rumpl">github.com/ad-si/Rumpl</a>.
+  </p>
+
+  <h2 id="highlights">Highlights</h2>
+  <ul class="grid wide" id="highlights-list"></ul>
+
+  <h2 id="instruments">All 128 General MIDI programs</h2>
+  <p class="lead">A short, idiomatic phrase for each program, shared within a family.</p>
+  <div id="instruments-list"></div>
+
+  <h2 id="kits">Drum kits</h2>
+  <p class="lead">GS / GM2 drum sets, selected by program change on channel 10.</p>
+  <ul class="grid wide" id="kits-list"></ul>
+
+  <h2 id="drums">Drum sounds</h2>
+  <p class="lead">
+    Every key of the GM2 drum map, four hits from soft to hard, then eight sixteenths.
+  </p>
+  <ul class="grid" id="drums-list"></ul>
+
+  <h2 id="features">MIDI features</h2>
+  <p class="lead">Each demo plays a phrase with the feature off and then on, or sweeps it.</p>
+  <ul class="grid wide" id="features-list"></ul>
+
+  <footer>
+    Audio is Opus. If a clip doesn't play, your browser lacks Ogg Opus
+    support – download it and use any media player.
+  </footer>
+</main>
+
+<script>
+const REPO = "https://github.com/ad-si/Rumpl/blob/main/examples";
+const RAW = "https://raw.githubusercontent.com/ad-si/Rumpl/main/examples";
+
+const PROGRAMS = ["Acoustic Grand Piano", "Bright Acoustic Piano", "Electric Grand Piano", "Honky-tonk Piano", "Electric Piano 1", "Electric Piano 2", "Harpsichord", "Clavinet", "Celesta", "Glockenspiel", "Music Box", "Vibraphone", "Marimba", "Xylophone", "Tubular Bells", "Dulcimer", "Drawbar Organ", "Percussive Organ", "Rock Organ", "Church Organ", "Reed Organ", "Accordion", "Harmonica", "Tango Accordion", "Acoustic Guitar (nylon)", "Acoustic Guitar (steel)", "Electric Guitar (jazz)", "Electric Guitar (clean)", "Electric Guitar (muted)", "Overdriven Guitar", "Distortion Guitar", "Guitar Harmonics", "Acoustic Bass", "Electric Bass (finger)", "Electric Bass (pick)", "Fretless Bass", "Slap Bass 1", "Slap Bass 2", "Synth Bass 1", "Synth Bass 2", "Violin", "Viola", "Cello", "Contrabass", "Tremolo Strings", "Pizzicato Strings", "Orchestral Harp", "Timpani", "String Ensemble 1", "String Ensemble 2", "Synth Strings 1", "Synth Strings 2", "Choir Aahs", "Voice Oohs", "Synth Voice", "Orchestra Hit", "Trumpet", "Trombone", "Tuba", "Muted Trumpet", "French Horn", "Brass Section", "Synth Brass 1", "Synth Brass 2", "Soprano Sax", "Alto Sax", "Tenor Sax", "Baritone Sax", "Oboe", "English Horn", "Bassoon", "Clarinet", "Piccolo", "Flute", "Recorder", "Pan Flute", "Blown Bottle", "Shakuhachi", "Whistle", "Ocarina", "Lead 1 (square)", "Lead 2 (sawtooth)", "Lead 3 (calliope)", "Lead 4 (chiff)", "Lead 5 (charang)", "Lead 6 (voice)", "Lead 7 (fifths)", "Lead 8 (bass + lead)", "Pad 1 (new age)", "Pad 2 (warm)", "Pad 3 (polysynth)", "Pad 4 (choir)", "Pad 5 (bowed)", "Pad 6 (metallic)", "Pad 7 (halo)", "Pad 8 (sweep)", "FX 1 (rain)", "FX 2 (soundtrack)", "FX 3 (crystal)", "FX 4 (atmosphere)", "FX 5 (brightness)", "FX 6 (goblins)", "FX 7 (echoes)", "FX 8 (sci-fi)", "Sitar", "Banjo", "Shamisen", "Koto", "Kalimba", "Bag pipe", "Fiddle", "Shanai", "Tinkle Bell", "Agogo", "Steel Drums", "Woodblock", "Taiko Drum", "Melodic Tom", "Synth Drum", "Reverse Cymbal", "Guitar Fret Noise", "Breath Noise", "Seashore", "Bird Tweet", "Telephone Ring", "Helicopter", "Applause", "Gunshot"];
+
+const FAMILIES = ["Piano", "Chromatic percussion", "Organ", "Guitar", "Bass", "Strings", "Ensemble", "Brass", "Reed", "Pipe", "Synth lead", "Synth pad", "Synth effects", "Ethnic", "Percussive", "Sound effects"];
+
+// GM2 drum map, keys 27–87.
+const DRUMS = ["High Q", "Slap", "Scratch Push", "Scratch Pull", "Sticks", "Square Click", "Metronome Click", "Metronome Bell", "Acoustic Bass Drum", "Bass Drum 1", "Side Stick", "Acoustic Snare", "Hand Clap", "Electric Snare", "Low Floor Tom", "Closed Hi-Hat", "High Floor Tom", "Pedal Hi-Hat", "Low Tom", "Open Hi-Hat", "Low-Mid Tom", "Hi-Mid Tom", "Crash Cymbal 1", "High Tom", "Ride Cymbal 1", "Chinese Cymbal", "Ride Bell", "Tambourine", "Splash Cymbal", "Cowbell", "Crash Cymbal 2", "Vibraslap", "Ride Cymbal 2", "Hi Bongo", "Low Bongo", "Mute Hi Conga", "Open Hi Conga", "Low Conga", "High Timbale", "Low Timbale", "High Agogo", "Low Agogo", "Cabasa", "Maracas", "Short Whistle", "Long Whistle", "Short Guiro", "Long Guiro", "Claves", "Hi Wood Block", "Low Wood Block", "Mute Cuica", "Open Cuica", "Mute Triangle", "Open Triangle", "Shaker", "Jingle Bell", "Belltree", "Castanets", "Mute Surdo", "Open Surdo"];
+
+const KITS = [
+  [0, "Standard", "The GM kit"],
+  [8, "Room", "Shorter, tighter kick, snare and toms"],
+  [16, "Power", "Big kick and snare, deep toms"],
+  [24, "Electronic", "Simmons-style toms, electronic kick and snare"],
+  [25, "TR-808", "Analog drum-machine sounds"],
+  [32, "Jazz", "Open, higher-tuned toms, longer-ringing kick"],
+  [40, "Brush", "Brush tap, slap and swirl"],
+  [48, "Orchestra", "Concert bass drum and snare, timpani, hand and concert cymbals"],
+  [56, "SFX", "The GS sound-effect set"],
+];
+
+// [path without extension, title, description]
+const HIGHLIGHTS = [
+  ["instruments/000-acoustic-grand-piano", "Acoustic Grand Piano", "Modal struck-string model fitted to a recorded grand"],
+  ["instruments/004-electric-piano-1", "Electric Piano 1", "Tine modes with a magnetic-pickup bark"],
+  ["instruments/016-drawbar-organ", "Drawbar Organ", "Through a modelled rotating speaker"],
+  ["instruments/024-acoustic-guitar-nylon", "Acoustic Guitar (nylon)", "Karplus-Strong plucked string"],
+  ["instruments/036-slap-bass-1", "Slap Bass 1", "Plucked string with a magnetic pickup"],
+  ["instruments/040-violin", "Violin", "Bowed-string waveguide with stick–slip friction"],
+  ["instruments/048-string-ensemble-1", "String Ensemble 1", "A section of detuned bowed strings"],
+  ["instruments/056-trumpet", "Trumpet", "Lip valve on a brass bore"],
+  ["instruments/065-alto-sax", "Alto Sax", "Reed on a conical bore"],
+  ["instruments/073-flute", "Flute", "Air jet on a bore"],
+  ["instruments/052-choir-aahs", "Choir Aahs", "Glottal source through vowel formants"],
+  ["instruments/012-marimba", "Marimba", "Struck-bar modes"],
+  ["instruments/081-lead-2-sawtooth", "Lead 2 (sawtooth)", "Classic analog oscillator stack"],
+  ["instruments/089-pad-2-warm", "Pad 2 (warm)", "Slow analog pad"],
+  ["instruments/128-drum-kit", "Drum kit", "A rock groove, a fill, then every GM drum key"],
+  ["kits/025-tr-808", "TR-808 kit", "Analog drum-machine kit"],
+];
+
+const slug = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const pad = (n, w) => String(n).padStart(w, "0");
+
+function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  e.append(...children);
+  return e;
+}
+
+function item(path, title, { num, desc } = {}) {
+  const name = el("span", { class: "name" });
+  if (num !== undefined) name.append(el("span", { class: "num" }, num));
+  name.append(title);
+  const li = el("li", { class: "item" },
+    el("div", { class: "head" }, name,
+      el("a", { class: "mid", href: `${REPO}/${path}.mid` }, "MIDI")));
+  if (desc) li.append(el("p", { class: "desc" }, desc));
+  li.append(el("audio", { controls: "", preload: "none", src: `${RAW}/${path}.opus` }));
+  return li;
+}
+
+const byId = (id) => document.getElementById(id);
+
+for (const [path, title, desc] of HIGHLIGHTS) {
+  byId("highlights-list").append(item(path, title, { desc }));
+}
+
+FAMILIES.forEach((family, f) => {
+  const list = el("ul", { class: "grid" });
+  for (let p = f * 8; p < f * 8 + 8; p++) {
+    const name = PROGRAMS[p];
+    list.append(item(`instruments/${pad(p, 3)}-${slug(name)}`, name, { num: p }));
+  }
+  byId("instruments-list").append(el("h3", {}, family), list);
+});
+
+for (const [prog, name, desc] of KITS) {
+  byId("kits-list").append(item(`kits/${pad(prog, 3)}-${slug(name)}`, name, { num: prog, desc }));
+}
+
+DRUMS.forEach((name, i) => {
+  const key = 27 + i;
+  byId("drums-list").append(item(`drums/${pad(key, 3)}-${slug(name)}`, name, { num: key }));
+});
+
+// The feature list grows with rumpl, so read it from the examples readme.
+fetch(`${RAW}/features/readme.md`)
+  .then((r) => (r.ok ? r.text() : Promise.reject(r.status)))
+  .then((md) => {
+    const row = /^\| \[`(\d+)-([a-z0-9-]+)\.mid`\]\([^)]*\) \| (.*) \|$/;
+    for (const line of md.split("\n")) {
+      const m = line.match(row);
+      if (!m) continue;
+      const [, num, name, desc] = m;
+      const title = name.replace(/-/g, " ").replace(/^./, (c) => c.toUpperCase());
+      byId("features-list").append(
+        item(`features/${num}-${name}`, title, { num: Number(num), desc: desc.replace(/`/g, "") }));
+    }
+  })
+  .catch(() => {
+    byId("features-list").append(el("li", {},
+      "Couldn't load the list – see ",
+      el("a", { href: "https://github.com/ad-si/Rumpl/tree/main/examples/features" }, "examples/features"),
+      "."));
+  });
+
+// Play one clip at a time.
+document.addEventListener("play", (e) => {
+  for (const a of document.querySelectorAll("audio")) {
+    if (a !== e.target) a.pause();
+  }
+  e.target.closest(".item")?.classList.add("playing");
+}, true);
+document.addEventListener("pause", (e) => {
+  e.target.closest(".item")?.classList.remove("playing");
+}, true);
+</script>
+</body>
+</html>

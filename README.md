@@ -7,8 +7,11 @@ Expect a chiptune / analog-synth aesthetic.
 
 ## Listen
 
-Renders of the demo MIDIs in [`examples/`](https://github.com/ad-si/Rumpl/tree/main/examples)
-(Opus, plays in the browser):
+**[▶ Play the demos in your browser](https://ad-si.github.io/Rumpl/)** —
+every General MIDI program, drum kit, drum sound and MIDI feature.
+
+Or open single renders of the demo MIDIs in
+[`examples/`](https://github.com/ad-si/Rumpl/tree/main/examples) (Opus):
 
 - Keys:
   [acoustic grand piano][piano],
