@@ -61,6 +61,28 @@
   .mid { font-size: .8rem; white-space: nowrap; }
   .desc { color: var(--muted); font-size: .9rem; margin: .15rem 0 0; }
   audio { width: 100%; height: 2.25rem; margin-top: .4rem; display: block; }
+  html { scroll-behavior: smooth; }
+  h2, h3 { scroll-margin-top: 1rem; }
+  .toc {
+    margin: 1.5rem 0 0;
+    padding: .75rem 1rem;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: .6rem;
+  }
+  .toc ul { list-style: none; margin: 0; padding: 0; }
+  .toc > ul { display: flex; flex-wrap: wrap; gap: .25rem 1.5rem; font-weight: 600; }
+  .toc > ul > li:has(ul) { flex-basis: 100%; }
+  .toc ul ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .1rem 1rem;
+    margin: .2rem 0 .3rem;
+    font-weight: 400;
+    font-size: .9rem;
+  }
+  .toc a { text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
   footer { margin-top: 3rem; color: var(--muted); font-size: .9rem; }
 </style>
 </head>
@@ -76,6 +98,17 @@
     Source, install instructions and docs:
     <a href="https://github.com/ad-si/Rumpl">github.com/ad-si/Rumpl</a>.
   </p>
+
+  <nav class="toc" aria-label="Contents">
+    <ul>
+      <li><a href="#highlights">Highlights</a></li>
+      <li><a href="#instruments">General MIDI programs</a>
+        <ul id="families-toc"></ul></li>
+      <li><a href="#kits">Drum kits</a></li>
+      <li><a href="#drums">Drum sounds</a></li>
+      <li><a href="#features">MIDI features</a></li>
+    </ul>
+  </nav>
 
   <h2 id="highlights">Highlights</h2>
   <ul class="grid wide" id="highlights-list"></ul>
@@ -181,7 +214,9 @@ FAMILIES.forEach((family, f) => {
     const name = PROGRAMS[p];
     list.append(item(`instruments/${pad(p, 3)}-${slug(name)}`, name, { num: p }));
   }
-  byId("instruments-list").append(el("h3", {}, family), list);
+  const id = slug(family);
+  byId("instruments-list").append(el("h3", { id }, family), list);
+  byId("families-toc").append(el("li", {}, el("a", { href: `#${id}` }, family)));
 });
 
 for (const [prog, name, desc] of KITS) {
