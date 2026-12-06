@@ -82,16 +82,36 @@ fn main() -> Result<()> {
     cli::Cmd::Render {
       file,
       out,
+      format,
+      no_dither,
       gain,
       sample_rate,
       tail,
       soundfont,
     } => {
+      use output::render::{RenderOptions, SampleFormat};
       warn_soundfont(soundfont.as_deref());
       let seq = midi::load(&file)?;
+      let opts = RenderOptions {
+        sample_rate,
+        gain,
+        tail_seconds: tail,
+        format: match format {
+          cli::Format::S16 => SampleFormat::S16,
+          cli::Format::S24 => SampleFormat::S24,
+          cli::Format::F32 => SampleFormat::F32,
+        },
+        dither: !no_dither,
+      };
       let out = out.unwrap_or_else(|| file.with_extension("wav"));
-      output::render::render_to_wav(&seq, &out, sample_rate, gain, tail)?;
-      eprintln!("rendered {} → {}", file.display(), out.display());
+      if out.as_os_str() == "-" {
+        let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+        output::render::render_to_writer(&seq, &mut stdout, &opts)?;
+        std::io::Write::flush(&mut stdout)?;
+      } else {
+        output::render::render_to_path(&seq, &out, &opts)?;
+        eprintln!("rendered {} → {}", file.display(), out.display());
+      }
     }
   }
   Ok(())

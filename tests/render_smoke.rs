@@ -95,3 +95,82 @@ fn renders_non_silent_wav_of_expected_length() {
   let _ = std::fs::remove_file(&mid_path);
   let _ = std::fs::remove_file(&wav_path);
 }
+
+/// Render `tiny_smf` with `args` in a fresh directory; returns the
+/// directory and the process output.
+fn render(args: &[&str]) -> (PathBuf, std::process::Output) {
+  let dir = std::env::temp_dir().join(format!(
+    "rumpl-test-fmt-{}-{}",
+    std::process::id(),
+    args.join("_")
+  ));
+  std::fs::create_dir_all(&dir).unwrap();
+  let mid_path = dir.join("a.mid");
+  std::fs::write(&mid_path, tiny_smf()).unwrap();
+  let out = std::process::Command::new(env!("CARGO_BIN_EXE_rumpl"))
+    .arg("render")
+    .arg(&mid_path)
+    .args(args)
+    .current_dir(&dir)
+    .output()
+    .expect("run rumpl render");
+  assert!(out.status.success(), "rumpl render {args:?}: {out:?}");
+  (dir, out)
+}
+
+/// Peak of the samples as a fraction of full scale, and the frame count.
+fn peak_and_frames<R: std::io::Read>(
+  reader: hound::WavReader<R>,
+) -> (f32, u32) {
+  let spec = reader.spec();
+  let frames = reader.duration();
+  let peak = match spec.sample_format {
+    hound::SampleFormat::Float => reader
+      .into_samples::<f32>()
+      .map(|s| s.unwrap().abs())
+      .fold(0.0, f32::max),
+    hound::SampleFormat::Int => {
+      let full = (1i64 << (spec.bits_per_sample - 1)) as f32;
+      reader
+        .into_samples::<i32>()
+        .map(|s| s.unwrap().unsigned_abs() as f32 / full)
+        .fold(0.0, f32::max)
+    }
+  };
+  (peak, frames)
+}
+
+#[test]
+fn renders_24_bit_and_float_and_to_stdout() {
+  let mut peaks = Vec::new();
+  for (format, bits, float) in
+    [("s16", 16, false), ("s24", 24, false), ("f32", 32, true)]
+  {
+    let out = format!("{format}.wav");
+    let (dir, _) = render(&[&out, "--tail", "0.5", "--format", format]);
+    let reader = hound::WavReader::open(dir.join(&out)).expect("open wav");
+    let spec = reader.spec();
+    assert_eq!(spec.bits_per_sample, bits, "{format}");
+    assert_eq!(spec.sample_format == hound::SampleFormat::Float, float);
+    assert_eq!(spec.channels, 2);
+    let (peak, frames) = peak_and_frames(reader);
+    assert!(
+      (frames as f32 - 44_100.0).abs() < 200.0,
+      "{format}: {frames}"
+    );
+    peaks.push(peak);
+  }
+  // Same audio in every format.
+  for p in &peaks[1..] {
+    assert!((p - peaks[0]).abs() < 1e-3, "peaks differ: {peaks:?}");
+  }
+
+  // `-` streams the WAV to stdout.
+  let (_, out) = render(&["-", "--tail", "0.5", "--format", "s24"]);
+  let reader = hound::WavReader::new(std::io::Cursor::new(out.stdout))
+    .expect("parse WAV from stdout");
+  assert_eq!(reader.spec().bits_per_sample, 24);
+  let (peak, frames) = peak_and_frames(reader);
+  assert!((frames as f32 - 44_100.0).abs() < 200.0);
+  assert!((peak - peaks[0]).abs() < 1e-3);
+}

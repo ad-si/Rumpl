@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -47,12 +47,20 @@ pub enum Cmd {
     /// Output .mid file, or a directory to name the file(s) automatically
     out: PathBuf,
   },
-  /// Render a MIDI file to a 16-bit stereo WAV.
+  /// Render a MIDI file to a stereo WAV.
   Render {
     /// Input .mid file
     file: PathBuf,
-    /// Output .wav file (defaults to the input path with a .wav extension)
+    /// Output .wav file (defaults to the input path with a .wav extension);
+    /// `-` writes the WAV to stdout
     out: Option<PathBuf>,
+    /// Sample format
+    #[arg(long, value_enum, default_value_t = Format::S16)]
+    format: Format,
+    /// Quantise without dither (integer formats are TPDF-dithered by
+    /// default)
+    #[arg(long)]
+    no_dither: bool,
     /// Master gain (0..1)
     #[arg(long, default_value_t = 0.8)]
     gain: f32,
@@ -66,6 +74,17 @@ pub enum Cmd {
     #[arg(long, hide = true)]
     soundfont: Option<PathBuf>,
   },
+}
+
+/// Sample format of rendered WAV files.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Format {
+  /// 16-bit integer
+  S16,
+  /// 24-bit integer
+  S24,
+  /// 32-bit float
+  F32,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -24,6 +24,7 @@ cargo install --path .
 rumpl play   file.mid               # real-time playback
 rumpl render file.mid               # render to file.wav alongside the input
 rumpl render file.mid out.wav       # offline render to 44.1 kHz / 16-bit stereo WAV
+rumpl render file.mid - | sox -t wav - out.flac   # render to stdout
 rumpl info   file.mid               # format, length, tempos and voices
 rumpl instruments                   # list the 128 GM programs
 rumpl demo   <target> <out>         # write a demo MIDI file (see `rumpl demo --help`)
@@ -37,6 +38,13 @@ Flags:
 - `--gain <f32>` — master gain (default `0.8`)
 - `--sample-rate <u32>` — render sample rate (default `44100`)
 - `--tail <f32>` — render seconds of release tail after last note-off (default `3.0`)
+
+`render`:
+
+- `--format s16|s24|f32` — 16-bit (default), 24-bit or 32-bit float WAV
+- `--no-dither` — 16-bit and 24-bit output is TPDF-dithered by default
+  (deterministic, so renders stay reproducible); this turns it off
+- An output path of `-` writes the WAV to stdout
 
 
 ## Library
@@ -55,11 +63,13 @@ rumpl::output::play::play(seq, 0.8, 3.0)?; // gain, tail seconds; blocks until d
 ```
 
 To render to a file instead:
-`rumpl::output::render::render_to_wav(&seq, Path::new("song.wav"), 44_100, 0.8, 3.0)?`.
+`rumpl::output::render::render_to_wav(&seq, Path::new("song.wav"), 44_100, 0.8, 3.0)?`,
+or `render_to_path` / `render_to_writer` with `RenderOptions`
+(sample format, dither) for 24-bit, float or any `Write`.
 
 `play` needs the `play` feature, which uses `cpal`
 (on Linux this requires the ALSA headers, e.g. `libasound2-dev`).
-`render_to_wav` is always available.
+Rendering is always available.
 See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
 
 
@@ -79,7 +89,8 @@ See [docs.rs/rumpl](https://docs.rs/rumpl) for the API.
   network, RT60 ≈ 1.9 s). The send level is MIDI CC91 (default 40, as in
   GM2/GS); a file can set CC91 to 0 for a dry channel.
 - A chorus send bus (CC93, default 0) sits next to the reverb.
-- Output goes to `cpal` for `play` or `hound` for `render`.
+- Output goes to `cpal` for `play`, or a streaming WAV writer for
+  `render`.
 
 
 ## MIDI support

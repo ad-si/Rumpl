@@ -60,7 +60,7 @@ The pipeline is a strict three-stage pull: parse → sequence → synth → outp
 - LFOs target one of `Pitch` / `Filter` / `Amp` and have a per-voice ramp-in delay. Pitch bend (plus tuning and portamento glide) is read once per render block, so it tracks live without re-keying.
 
 ### `output/` — sinks
-- `render.rs`: blocking pull through `Sequencer` for `total_samples` frames, each block written as 16-bit interleaved stereo via `hound`. Block size 512 frames.
+- `render.rs`: blocking pull through `Sequencer` for `total_samples` frames into a streaming WAV writer (header first, sizes known up front, so it can write to stdout): `SampleFormat` S16 / S24 (WAVE_FORMAT_EXTENSIBLE) / F32 (extensible + `fact`). S16 and S24 are TPDF-dithered (±1 LSB) by a fixed-seed xorshift, so renders stay deterministic; `--no-dither` truncates as before. `render_to_wav` keeps its old signature (dithered 16-bit); `render_to_path` / `render_to_writer` take `RenderOptions`. `hound` is only a dev-dependency (tests read the WAVs back). Block size 512 frames.
 - `play.rs`: producer thread renders into a `ringbuf` `HeapRb<f32>` (~185 ms at 44.1 kHz); `cpal` audio callback drains it. Block size 256 frames. Handles f32/i16/u16 device formats and downmixes/fans-out to non-stereo devices. Uses an `AtomicBool` stop flag for shutdown coordination.
 
 ### Demos

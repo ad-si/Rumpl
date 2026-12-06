@@ -9,7 +9,10 @@
 //! The library entry points are:
 //!
 //! - [`midi::load`] — parse a `.mid` file into a [`midi::Sequence`].
-//! - [`output::render::render_to_wav`] — render a sequence offline to WAV.
+//! - [`output::render::render_to_wav`] — render a sequence offline to a
+//!   dithered 16-bit WAV; [`output::render::render_to_path`] and
+//!   [`output::render::render_to_writer`] take [`output::render::RenderOptions`]
+//!   for 24-bit or float output and write to any file or `Write` (stdout).
 //! - `output::play::play` — play a sequence in real time. Only available
 //!   with the `play` feature, which uses [cpal](https://crates.io/crates/cpal)
 //!   and on Linux needs the ALSA development headers (`libasound2-dev`).

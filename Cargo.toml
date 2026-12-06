@@ -26,7 +26,6 @@ play = ["dep:cpal", "dep:ringbuf"]
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }
 midly = "0.5"
-hound = "3"
 cpal = { version = "0.15", optional = true }
 ringbuf = { version = "0.4", optional = true }
 anyhow = "1"
@@ -35,3 +34,6 @@ anyhow = "1"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[dev-dependencies]
+hound = "3"
