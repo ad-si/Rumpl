@@ -5,6 +5,60 @@ algorithmically — no SoundFont, no sample library, no FluidSynth.
 Expect a chiptune / analog-synth aesthetic.
 
 
+## Listen
+
+Renders of the demo MIDIs in [`examples/`](https://github.com/ad-si/Rumpl/tree/main/examples)
+(Opus, plays in the browser):
+
+- Keys:
+  [acoustic grand piano][piano],
+  [electric piano][ep],
+  [drawbar organ][organ],
+  [marimba][marimba]
+- Strings:
+  [nylon guitar][guitar],
+  [slap bass][bass],
+  [violin][violin],
+  [string ensemble][strings]
+- Winds and voices:
+  [trumpet][trumpet],
+  [alto sax][sax],
+  [flute][flute],
+  [choir][choir]
+- Synths:
+  [sawtooth lead][saw],
+  [warm pad][pad]
+- Drums:
+  [rock groove and GM drum map][drums],
+  [TR-808 kit][808],
+  [brush kit][brush]
+
+All 128 programs: [`examples/instruments/`][instruments],
+every drum sound: [`examples/drums/`][drumdir],
+every MIDI feature (off vs. on): [`examples/features/`][features].
+
+[piano]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/000-acoustic-grand-piano.opus
+[ep]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/004-electric-piano-1.opus
+[organ]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/016-drawbar-organ.opus
+[marimba]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/012-marimba.opus
+[guitar]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/024-acoustic-guitar-nylon.opus
+[bass]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/036-slap-bass-1.opus
+[violin]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/040-violin.opus
+[strings]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/048-string-ensemble-1.opus
+[trumpet]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/056-trumpet.opus
+[sax]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/065-alto-sax.opus
+[flute]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/073-flute.opus
+[choir]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/052-choir-aahs.opus
+[saw]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/081-lead-2-sawtooth.opus
+[pad]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/089-pad-2-warm.opus
+[drums]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/instruments/128-drum-kit.opus
+[808]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/kits/025-tr-808.opus
+[brush]: https://raw.githubusercontent.com/ad-si/Rumpl/main/examples/kits/040-brush.opus
+[instruments]: https://github.com/ad-si/Rumpl/tree/main/examples/instruments
+[drumdir]: https://github.com/ad-si/Rumpl/tree/main/examples/drums
+[features]: https://github.com/ad-si/Rumpl/tree/main/examples/features
+
+
 ## Install
 
 ```sh
